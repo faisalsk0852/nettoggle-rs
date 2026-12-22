@@ -1,5 +1,12 @@
 # NetToggle RS
 
+[![Release](https://img.shields.io/github/v/release/faisalsk0852/nettoggle-rs?style=flat-square&color=10b981)](https://github.com/faisalsk0852/nettoggle-rs/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20(x64)-0078d4?style=flat-square)](#setup-guide-windows-10--11)
+[![Built with Rust](https://img.shields.io/badge/built%20with-Rust-orange?style=flat-square&logo=rust)](Cargo.toml)
+[![Binary Size](https://img.shields.io/badge/binary-~1.7%20MB-0f172a?style=flat-square)](https://github.com/faisalsk0852/nettoggle-rs/releases/tag/v0.1.0)
+[![Downloads](https://img.shields.io/github/downloads/faisalsk0852/nettoggle-rs/total?style=flat-square&color=64748b)](https://github.com/faisalsk0852/nettoggle-rs/releases)
+
 A lightweight, single-binary Windows utility (**GUI + System Tray + CLI**) written in Rust for inspecting network adapters, switching DNS profiles, managing Internet Connection Sharing (ICS), bouncing wedged adapters, flushing DNS, and monitoring link drops.
 
 - **Single standalone executable (~1.7 MB)** — zero Electron, zero WebView2, zero external assets.
