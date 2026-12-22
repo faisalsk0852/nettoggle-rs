@@ -1,0 +1,803 @@
+//! Pure TOML configuration loader and validator for NetToggle RS.
+//!
+//! Reads user-defined DNS profiles and general preferences from
+//! `%APPDATA%\NetToggle\config.toml` without invoking any Windows APIs.
+
+use std::collections::BTreeMap;
+use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::traits::{DnsConfig, DnsProfile, normalize_guid};
+
+/// Minimum permitted notification debounce window in milliseconds.
+pub const MIN_DEBOUNCE_MS: u64 = 50;
+/// Maximum permitted notification debounce window in milliseconds.
+pub const MAX_DEBOUNCE_MS: u64 = 5_000;
+
+/// Errors produced when locating, reading, parsing, or validating `config.toml`.
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    /// Failed to determine the user configuration directory (`%APPDATA%`).
+    #[error("Could not determine configuration path: {0}")]
+    MissingAppData(&'static str),
+    /// Failed to read configuration file from disk.
+    #[error("Failed to read config file `{path}`: {source}")]
+    Io {
+        /// Path that could not be read.
+        path: PathBuf,
+        /// Underlying I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// TOML syntax or schema deserialization error.
+    #[error("Failed to parse TOML configuration: {0}")]
+    Parse(#[from] toml::de::Error),
+    /// Semantic validation failure on a configuration field or profile.
+    #[error("Invalid configuration value for `{field}`: {detail}")]
+    Validation {
+        /// Dotted field path or profile name.
+        field: String,
+        /// Human-readable reason the value was rejected.
+        detail: String,
+    },
+    /// Requested profile key was not defined in configuration.
+    #[error("DNS profile `{name}` was not found in configuration")]
+    ProfileNotFound {
+        /// Profile key requested by caller.
+        name: String,
+    },
+}
+
+/// General runtime preferences parsed from `[general]`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GeneralConfig {
+    /// Debounce window (milliseconds) for coalescing rapid interface/IP notifications.
+    pub debounce_ms: u64,
+    /// Optional auto-revert timeout (seconds) when bouncing the active uplink adapter (`0` disables).
+    pub reset_revert_timeout_secs: u64,
+    /// Whether to require confirmation before resetting the active uplink adapter.
+    pub confirm_active_uplink_reset: bool,
+    /// Whether to show desktop notifications on link drops.
+    pub notify_on_link_drop: bool,
+    /// Whether to show desktop notifications on link recovery.
+    pub notify_on_link_up: bool,
+    /// Default tracing log level filter.
+    pub log_level: String,
+    /// Optional custom path for the pre-mutation state snapshot JSON file.
+    pub snapshot_path: String,
+}
+
+impl Default for GeneralConfig {
+    fn default() -> Self {
+        Self {
+            debounce_ms: 350,
+            reset_revert_timeout_secs: 15,
+            confirm_active_uplink_reset: true,
+            notify_on_link_drop: true,
+            notify_on_link_up: false,
+            log_level: "info".to_owned(),
+            snapshot_path: String::new(),
+        }
+    }
+}
+
+/// Validated DNS profile definition stored in [`AppConfig`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ProfileSpec {
+    /// Human-readable display label for tray menus and tables.
+    pub display_name: String,
+    /// DNS mode and IPv4/IPv6 server lists.
+    pub config: DnsConfig,
+}
+
+impl ProfileSpec {
+    /// Converts this specification into a [`DnsProfile`] keyed by `name`.
+    pub fn to_dns_profile(&self, name: impl Into<String>) -> DnsProfile {
+        DnsProfile {
+            name: name.into(),
+            config: self.config.clone(),
+        }
+    }
+}
+
+/// Optional ICS quick-pair preset defined in `[[ics_presets]]`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IcsPreset {
+    /// Human-readable label shown in the ICS tray submenu.
+    pub name: String,
+    /// Normalized GUID of the public internet-facing adapter.
+    pub public_adapter_guid: String,
+    /// Normalized GUID of the private shared adapter.
+    pub private_adapter_guid: String,
+}
+
+/// Validated NetToggle RS application configuration.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AppConfig {
+    /// General runtime preferences.
+    pub general: GeneralConfig,
+    /// Named DNS profiles indexed by lowercase key.
+    pub profiles: BTreeMap<String, ProfileSpec>,
+    /// Optional ICS sharing presets.
+    pub ics_presets: Vec<IcsPreset>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAppConfig {
+    #[serde(default)]
+    general: GeneralConfig,
+    #[serde(default)]
+    profiles: BTreeMap<String, RawProfile>,
+    #[serde(default)]
+    ics_presets: Vec<IcsPreset>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawProfile {
+    #[serde(default)]
+    display_name: String,
+    mode: String,
+    #[serde(default)]
+    ipv4: Vec<String>,
+    #[serde(default)]
+    ipv6: Vec<String>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        let mut profiles = BTreeMap::new();
+        profiles.insert(
+            "dhcp".to_owned(),
+            ProfileSpec {
+                display_name: "Automatic (DHCP)".to_owned(),
+                config: DnsConfig::Dhcp,
+            },
+        );
+        profiles.insert(
+            "cloudflare".to_owned(),
+            ProfileSpec {
+                display_name: "Cloudflare (1.1.1.1)".to_owned(),
+                config: DnsConfig::Static {
+                    ipv4: vec![Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(1, 0, 0, 1)],
+                    ipv6: vec![
+                        Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111),
+                        Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1001),
+                    ],
+                },
+            },
+        );
+        profiles.insert(
+            "quad9".to_owned(),
+            ProfileSpec {
+                display_name: "Quad9 Filtered (9.9.9.9)".to_owned(),
+                config: DnsConfig::Static {
+                    ipv4: vec![Ipv4Addr::new(9, 9, 9, 9), Ipv4Addr::new(149, 112, 112, 112)],
+                    ipv6: vec![
+                        Ipv6Addr::new(0x2620, 0xfe, 0, 0, 0, 0, 0, 0xfe),
+                        Ipv6Addr::new(0x2620, 0xfe, 0, 0, 0, 0, 0, 0x9),
+                    ],
+                },
+            },
+        );
+        profiles.insert(
+            "google".to_owned(),
+            ProfileSpec {
+                display_name: "Google Public DNS (8.8.8.8)".to_owned(),
+                config: DnsConfig::Static {
+                    ipv4: vec![Ipv4Addr::new(8, 8, 8, 8), Ipv4Addr::new(8, 8, 4, 4)],
+                    ipv6: vec![
+                        Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888),
+                        Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8844),
+                    ],
+                },
+            },
+        );
+        Self {
+            general: GeneralConfig::default(),
+            profiles,
+            ics_presets: Vec::new(),
+        }
+    }
+}
+
+impl AppConfig {
+    /// Parses and validates TOML configuration from a UTF-8 string.
+    pub fn from_toml_str(raw: &str) -> Result<Self, ConfigError> {
+        let parsed: RawAppConfig = toml::from_str(raw)?;
+        validate_raw_config(parsed)
+    }
+
+    /// Reads, parses, and validates a configuration file at `path`.
+    pub fn load_from_path(path: &Path) -> Result<Self, ConfigError> {
+        let content = fs::read_to_string(path).map_err(|source| ConfigError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Self::from_toml_str(&content)
+    }
+
+    /// Loads `path` if it exists; otherwise returns [`AppConfig::default`].
+    pub fn load_or_default(path: &Path) -> Result<Self, ConfigError> {
+        if path.exists() {
+            Self::load_from_path(path)
+        } else {
+            Ok(Self::default())
+        }
+    }
+
+    /// Looks up a DNS profile by key (case-insensitive).
+    pub fn get_profile(&self, name: &str) -> Result<DnsProfile, ConfigError> {
+        let key = name.trim().to_ascii_lowercase();
+        let spec = self
+            .profiles
+            .get(&key)
+            .ok_or_else(|| ConfigError::ProfileNotFound {
+                name: name.trim().to_owned(),
+            })?;
+        Ok(spec.to_dns_profile(key))
+    }
+
+    /// Returns the configured snapshot path override, or `None` if unset.
+    pub fn snapshot_path_override(&self) -> Option<PathBuf> {
+        let trimmed = self.general.snapshot_path.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(trimmed))
+        }
+    }
+
+    /// Serializes this configuration into clean, validated TOML text.
+    pub fn to_toml_string(&self) -> Result<String, ConfigError> {
+        let mut profiles = BTreeMap::new();
+        for (key, spec) in &self.profiles {
+            let raw = match &spec.config {
+                DnsConfig::Dhcp => RawProfile {
+                    display_name: spec.display_name.clone(),
+                    mode: "dhcp".to_owned(),
+                    ipv4: Vec::new(),
+                    ipv6: Vec::new(),
+                },
+                DnsConfig::Static { ipv4, ipv6 } => RawProfile {
+                    display_name: spec.display_name.clone(),
+                    mode: "static".to_owned(),
+                    ipv4: ipv4.iter().map(ToString::to_string).collect(),
+                    ipv6: ipv6.iter().map(ToString::to_string).collect(),
+                },
+            };
+            profiles.insert(key.clone(), raw);
+        }
+
+        let serializable = RawAppConfig {
+            general: self.general.clone(),
+            profiles,
+            ics_presets: self.ics_presets.clone(),
+        };
+        let body =
+            toml::to_string_pretty(&serializable).map_err(|err| ConfigError::Validation {
+                field: "config".to_owned(),
+                detail: err.to_string(),
+            })?;
+        Ok(format!(
+            "# NetToggle RS configuration\n# Managed via the NetToggle RS GUI or edited directly.\n\n{body}"
+        ))
+    }
+
+    /// Persists this configuration atomically (temp file in same directory, flush, sync, rename).
+    pub fn save_atomic(&self, path: &Path) -> Result<(), ConfigError> {
+        let text = self.to_toml_string()?;
+        // Round-trip validate before touching disk.
+        let _ = Self::from_toml_str(&text)?;
+
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+
+        let stem = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config.toml");
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let temp_path = parent.join(format!(".{stem}.tmp.{}.{nanos}", std::process::id()));
+
+        let write_result = (|| -> Result<(), std::io::Error> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp_path)?;
+            file.write_all(text.as_bytes())?;
+            file.flush()?;
+            file.sync_all()?;
+            Ok(())
+        })();
+
+        if let Err(source) = write_result {
+            let _ = fs::remove_file(&temp_path);
+            return Err(ConfigError::Io {
+                path: temp_path,
+                source,
+            });
+        }
+        if let Err(source) = fs::rename(&temp_path, path) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(ConfigError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+        Ok(())
+    }
+
+    /// Validates and inserts or updates a DNS profile by key (returning the normalized key).
+    pub fn upsert_profile(
+        &mut self,
+        raw_key: &str,
+        display_name: &str,
+        mode: &str,
+        ipv4_raw: &str,
+        ipv6_raw: &str,
+    ) -> Result<String, ConfigError> {
+        let key = normalize_profile_key(raw_key)?;
+        let raw_profile = RawProfile {
+            display_name: display_name.trim().to_owned(),
+            mode: mode.trim().to_owned(),
+            ipv4: split_ip_entries(ipv4_raw),
+            ipv6: split_ip_entries(ipv6_raw),
+        };
+        let spec = validate_profile(&key, raw_profile)?;
+        self.profiles.insert(key.clone(), spec);
+        Ok(key)
+    }
+
+    /// Removes a DNS profile by key, refusing to delete the last remaining profile.
+    pub fn remove_profile(&mut self, key: &str) -> Result<(), ConfigError> {
+        let normalized = key.trim().to_ascii_lowercase();
+        if !self.profiles.contains_key(&normalized) {
+            return Err(ConfigError::ProfileNotFound {
+                name: key.trim().to_owned(),
+            });
+        }
+        if self.profiles.len() <= 1 {
+            return Err(ConfigError::Validation {
+                field: "profiles".to_owned(),
+                detail: "cannot delete the last remaining DNS profile".to_owned(),
+            });
+        }
+        self.profiles.remove(&normalized);
+        Ok(())
+    }
+}
+
+/// Validates and normalizes a DNS profile key (`a-z`, `0-9`, `-`, `_`).
+pub fn normalize_profile_key(raw: &str) -> Result<String, ConfigError> {
+    let key = raw.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return Err(ConfigError::Validation {
+            field: "profile_key".to_owned(),
+            detail: "profile key must not be empty".to_owned(),
+        });
+    }
+    if !key
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    {
+        return Err(ConfigError::Validation {
+            field: "profile_key".to_owned(),
+            detail: "use only letters, digits, hyphens (-), or underscores (_)".to_owned(),
+        });
+    }
+    Ok(key)
+}
+
+fn split_ip_entries(raw: &str) -> Vec<String> {
+    raw.split([',', ';', ' ', '\t', '\r', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+/// Returns `%APPDATA%\NetToggle\config.toml`.
+pub fn default_config_path() -> Result<PathBuf, ConfigError> {
+    let appdata = env::var_os("APPDATA").ok_or(ConfigError::MissingAppData(
+        "APPDATA environment variable is not set",
+    ))?;
+    Ok(PathBuf::from(appdata).join("NetToggle").join("config.toml"))
+}
+
+fn validate_raw_config(raw: RawAppConfig) -> Result<AppConfig, ConfigError> {
+    validate_general(&raw.general)?;
+
+    if raw.profiles.is_empty() {
+        return Err(ConfigError::Validation {
+            field: "profiles".to_owned(),
+            detail: "at least one DNS profile must be defined".to_owned(),
+        });
+    }
+
+    let mut profiles = BTreeMap::new();
+    for (raw_key, raw_profile) in raw.profiles {
+        let key = raw_key.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return Err(ConfigError::Validation {
+                field: "profiles".to_owned(),
+                detail: "profile key must not be empty".to_owned(),
+            });
+        }
+        if profiles.contains_key(&key) {
+            return Err(ConfigError::Validation {
+                field: format!("profiles.{raw_key}"),
+                detail: format!("duplicate profile key `{key}` after lowercasing"),
+            });
+        }
+        let spec = validate_profile(&key, raw_profile)?;
+        profiles.insert(key, spec);
+    }
+
+    let mut ics_presets = Vec::with_capacity(raw.ics_presets.len());
+    for (idx, preset) in raw.ics_presets.into_iter().enumerate() {
+        ics_presets.push(validate_ics_preset(idx, preset)?);
+    }
+
+    Ok(AppConfig {
+        general: raw.general,
+        profiles,
+        ics_presets,
+    })
+}
+
+fn validate_general(general: &GeneralConfig) -> Result<(), ConfigError> {
+    if !(MIN_DEBOUNCE_MS..=MAX_DEBOUNCE_MS).contains(&general.debounce_ms) {
+        return Err(ConfigError::Validation {
+            field: "general.debounce_ms".to_owned(),
+            detail: format!(
+                "must be between {MIN_DEBOUNCE_MS} and {MAX_DEBOUNCE_MS} ms (got {})",
+                general.debounce_ms
+            ),
+        });
+    }
+
+    let level = general.log_level.trim().to_ascii_lowercase();
+    if !["error", "warn", "info", "debug", "trace"].contains(&level.as_str()) {
+        return Err(ConfigError::Validation {
+            field: "general.log_level".to_owned(),
+            detail: format!(
+                "unsupported log level `{}`; expected error, warn, info, debug, or trace",
+                general.log_level
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn validate_profile(key: &str, raw: RawProfile) -> Result<ProfileSpec, ConfigError> {
+    let display_name = if raw.display_name.trim().is_empty() {
+        key.to_owned()
+    } else {
+        raw.display_name.trim().to_owned()
+    };
+
+    let mode = raw.mode.trim().to_ascii_lowercase();
+    let config = match mode.as_str() {
+        "dhcp" => {
+            if !raw.ipv4.is_empty() || !raw.ipv6.is_empty() {
+                return Err(ConfigError::Validation {
+                    field: format!("profiles.{key}"),
+                    detail: "DHCP profile must not specify ipv4 or ipv6 servers".to_owned(),
+                });
+            }
+            DnsConfig::Dhcp
+        }
+        "static" => {
+            let mut ipv4 = Vec::with_capacity(raw.ipv4.len());
+            for entry in raw.ipv4 {
+                let parsed =
+                    entry
+                        .trim()
+                        .parse::<Ipv4Addr>()
+                        .map_err(|_| ConfigError::Validation {
+                            field: format!("profiles.{key}.ipv4"),
+                            detail: format!("invalid IPv4 address `{entry}`"),
+                        })?;
+                if parsed.is_unspecified() {
+                    return Err(ConfigError::Validation {
+                        field: format!("profiles.{key}.ipv4"),
+                        detail: "unspecified address `0.0.0.0` is not valid as a DNS server"
+                            .to_owned(),
+                    });
+                }
+                if !ipv4.contains(&parsed) {
+                    ipv4.push(parsed);
+                }
+            }
+
+            let mut ipv6 = Vec::with_capacity(raw.ipv6.len());
+            for entry in raw.ipv6 {
+                let parsed =
+                    entry
+                        .trim()
+                        .parse::<Ipv6Addr>()
+                        .map_err(|_| ConfigError::Validation {
+                            field: format!("profiles.{key}.ipv6"),
+                            detail: format!("invalid IPv6 address `{entry}`"),
+                        })?;
+                if parsed.is_unspecified() {
+                    return Err(ConfigError::Validation {
+                        field: format!("profiles.{key}.ipv6"),
+                        detail: "unspecified address `::` is not valid as a DNS server".to_owned(),
+                    });
+                }
+                if !ipv6.contains(&parsed) {
+                    ipv6.push(parsed);
+                }
+            }
+
+            if ipv4.is_empty() && ipv6.is_empty() {
+                return Err(ConfigError::Validation {
+                    field: format!("profiles.{key}"),
+                    detail: "static profile must define at least one IPv4 or IPv6 DNS server"
+                        .to_owned(),
+                });
+            }
+            DnsConfig::Static { ipv4, ipv6 }
+        }
+        other => {
+            return Err(ConfigError::Validation {
+                field: format!("profiles.{key}.mode"),
+                detail: format!("expected `dhcp` or `static`, got `{other}`"),
+            });
+        }
+    };
+
+    Ok(ProfileSpec {
+        display_name,
+        config,
+    })
+}
+
+fn validate_ics_preset(index: usize, preset: IcsPreset) -> Result<IcsPreset, ConfigError> {
+    let field_prefix = format!("ics_presets[{index}]");
+    let name = preset.name.trim().to_owned();
+    if name.is_empty() {
+        return Err(ConfigError::Validation {
+            field: format!("{field_prefix}.name"),
+            detail: "preset name must not be empty".to_owned(),
+        });
+    }
+    let public_adapter_guid =
+        normalize_guid(&preset.public_adapter_guid).map_err(|err| ConfigError::Validation {
+            field: format!("{field_prefix}.public_adapter_guid"),
+            detail: err.to_string(),
+        })?;
+    let private_adapter_guid =
+        normalize_guid(&preset.private_adapter_guid).map_err(|err| ConfigError::Validation {
+            field: format!("{field_prefix}.private_adapter_guid"),
+            detail: err.to_string(),
+        })?;
+    if public_adapter_guid == private_adapter_guid {
+        return Err(ConfigError::Validation {
+            field: field_prefix,
+            detail: "public and private adapter GUIDs must be distinct".to_owned(),
+        });
+    }
+    Ok(IcsPreset {
+        name,
+        public_adapter_guid,
+        private_adapter_guid,
+    })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_example_config_strictly() {
+        let raw = include_str!("../config.example.toml");
+        let cfg = AppConfig::from_toml_str(raw).unwrap();
+        assert_eq!(cfg.general.debounce_ms, 350);
+        assert_eq!(cfg.general.reset_revert_timeout_secs, 15);
+        assert!(cfg.profiles.contains_key("dhcp"));
+        assert!(cfg.profiles.contains_key("cloudflare"));
+        assert!(cfg.profiles.contains_key("quad9"));
+        assert!(cfg.profiles.contains_key("google"));
+        assert!(cfg.profiles.contains_key("local-pihole"));
+        assert_eq!(cfg.get_profile("CloudFlare").unwrap().name, "cloudflare");
+    }
+
+    #[test]
+    fn rejects_invalid_profiles_and_unknown_fields() {
+        let bad_static = r#"
+[profiles.empty]
+mode = "static"
+ipv4 = []
+ipv6 = []
+"#;
+        assert!(matches!(
+            AppConfig::from_toml_str(bad_static),
+            Err(ConfigError::Validation { .. })
+        ));
+
+        let dhcp_with_ip = r#"
+[profiles.dhcp]
+mode = "dhcp"
+ipv4 = ["1.1.1.1"]
+"#;
+        assert!(matches!(
+            AppConfig::from_toml_str(dhcp_with_ip),
+            Err(ConfigError::Validation { .. })
+        ));
+
+        let bad_ipv4 = r#"
+[profiles.bad]
+mode = "static"
+ipv4 = ["999.1.1.1"]
+"#;
+        assert!(matches!(
+            AppConfig::from_toml_str(bad_ipv4),
+            Err(ConfigError::Validation { .. })
+        ));
+
+        let unspecified = r#"
+[profiles.zero]
+mode = "static"
+ipv4 = ["0.0.0.0"]
+"#;
+        assert!(matches!(
+            AppConfig::from_toml_str(unspecified),
+            Err(ConfigError::Validation { .. })
+        ));
+
+        let unknown_key = r#"
+[general]
+debounce_ms = 350
+typo_key = true
+[profiles.dhcp]
+mode = "dhcp"
+"#;
+        assert!(matches!(
+            AppConfig::from_toml_str(unknown_key),
+            Err(ConfigError::Parse(_))
+        ));
+    }
+
+    #[test]
+    fn validates_duplicate_case_insensitive_keys_and_ics_presets() {
+        let dup = r#"
+[profiles.Home]
+mode = "dhcp"
+[profiles.home]
+mode = "dhcp"
+"#;
+        assert!(matches!(
+            AppConfig::from_toml_str(dup),
+            Err(ConfigError::Validation { .. })
+        ));
+
+        let same_ics = r#"
+[profiles.dhcp]
+mode = "dhcp"
+[[ics_presets]]
+name = "Broken"
+public_adapter_guid = "11111111-2222-3333-4444-555555555551"
+private_adapter_guid = "{11111111-2222-3333-4444-555555555551}"
+"#;
+        assert!(matches!(
+            AppConfig::from_toml_str(same_ics),
+            Err(ConfigError::Validation { .. })
+        ));
+
+        let valid_ics = r#"
+[profiles.dhcp]
+mode = "dhcp"
+[[ics_presets]]
+name = "Wi-Fi to USB"
+public_adapter_guid = "{11111111-2222-3333-4444-555555555551}"
+private_adapter_guid = "11111111-2222-3333-4444-555555555552"
+"#;
+        let parsed = AppConfig::from_toml_str(valid_ics).unwrap();
+        let preset = parsed.ics_presets.first().unwrap();
+        assert_eq!(
+            preset.public_adapter_guid,
+            "11111111-2222-3333-4444-555555555551"
+        );
+    }
+
+    #[test]
+    fn deduplicates_dns_servers_and_validates_debounce_bounds() {
+        let raw = r#"
+[general]
+debounce_ms = 250
+log_level = "debug"
+[profiles.custom]
+mode = "static"
+ipv4 = ["1.1.1.1", "1.1.1.1", "1.0.0.1"]
+"#;
+        let cfg = AppConfig::from_toml_str(raw).unwrap();
+        match &cfg.get_profile("custom").unwrap().config {
+            DnsConfig::Static { ipv4, ipv6 } => {
+                assert_eq!(
+                    ipv4,
+                    &vec![Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(1, 0, 0, 1)]
+                );
+                assert!(ipv6.is_empty());
+            }
+            DnsConfig::Dhcp => panic!("expected static profile"),
+        }
+
+        let too_low = r#"
+[general]
+debounce_ms = 10
+[profiles.dhcp]
+mode = "dhcp"
+"#;
+        assert!(matches!(
+            AppConfig::from_toml_str(too_low),
+            Err(ConfigError::Validation { .. })
+        ));
+    }
+
+    #[test]
+    fn upsert_remove_and_save_atomic_roundtrip() {
+        let mut cfg = AppConfig::default();
+        let key = cfg
+            .upsert_profile(
+                "AdGuard-Family",
+                "AdGuard Family",
+                "static",
+                "94.140.14.15, 94.140.15.16",
+                "2a10:50c0::bad1:ff, 2a10:50c0::bad2:ff",
+            )
+            .unwrap();
+        assert_eq!(key, "adguard-family");
+
+        let dir = std::env::temp_dir().join(format!(
+            "nettoggle_cfg_roundtrip_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("config.toml");
+        cfg.save_atomic(&path).unwrap();
+
+        let reloaded = AppConfig::load_from_path(&path).unwrap();
+        assert_eq!(reloaded, cfg);
+
+        let mut mutable = reloaded;
+        mutable.remove_profile("adguard-family").unwrap();
+        assert!(!mutable.profiles.contains_key("adguard-family"));
+
+        // Refuse removing the last remaining profile.
+        let mut single = AppConfig::from_toml_str("[profiles.dhcp]\nmode = \"dhcp\"\n").unwrap();
+        assert!(matches!(
+            single.remove_profile("dhcp"),
+            Err(ConfigError::Validation { .. })
+        ));
+
+        // Reject invalid profile keys.
+        assert!(normalize_profile_key("bad name!").is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

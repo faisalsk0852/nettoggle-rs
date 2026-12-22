@@ -1,0 +1,19 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Local runtime logs and backups
+*.log
+*.tmp
+*.bak
+*.lnk
+
+# User-specific config / snapshots (keep config.example.toml)
+/config.toml
+/snapshots/
+
+# OS / editor clutter
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

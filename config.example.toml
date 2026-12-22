@@ -1,0 +1,72 @@
+# NetToggle RS configuration example
+# Copy to: %APPDATA%\NetToggle\config.toml
+#
+# All adapter references in persistent settings should use stable interface GUIDs
+# or NET_LUID hex values rather than friendly names (which can be renamed or duplicated).
+
+[general]
+# Debounce window (milliseconds) for coalescing rapid IP/interface change bursts.
+# Recommended range: 250-500 ms.
+debounce_ms = 350
+
+# Optional auto-revert timeout (seconds) when bouncing the active uplink adapter.
+# Set to 0 to disable auto-revert.
+reset_revert_timeout_secs = 15
+
+# Warn before resetting the adapter carrying the active default route.
+confirm_active_uplink_reset = true
+
+# Desktop notification toggles (used by the system tray in Phase 4).
+notify_on_link_drop = true
+notify_on_link_up = false
+
+# Default log filter level: error | warn | info | debug | trace
+log_level = "info"
+
+# Optional override path for pre-mutation state snapshots.
+# Leave empty to use %APPDATA%\NetToggle\snapshots\last.json
+snapshot_path = ""
+
+# ---------------------------------------------------------------------------
+# DNS Profiles
+# ---------------------------------------------------------------------------
+# Each profile defines `mode = "dhcp"` or `mode = "static"` with IPv4/IPv6 lists.
+# If an adapter lacks IPv6, IPv4 servers are still applied with a warning.
+
+[profiles.dhcp]
+display_name = "Automatic (DHCP)"
+mode = "dhcp"
+
+[profiles.cloudflare]
+display_name = "Cloudflare (1.1.1.1)"
+mode = "static"
+ipv4 = ["1.1.1.1", "1.0.0.1"]
+ipv6 = ["2606:4700:4700::1111", "2606:4700:4700::1001"]
+
+[profiles.quad9]
+display_name = "Quad9 Filtered (9.9.9.9)"
+mode = "static"
+ipv4 = ["9.9.9.9", "149.112.112.112"]
+ipv6 = ["2620:fe::fe", "2620:fe::9"]
+
+[profiles.google]
+display_name = "Google Public DNS (8.8.8.8)"
+mode = "static"
+ipv4 = ["8.8.8.8", "8.8.4.4"]
+ipv6 = ["2001:4860:4860::8888", "2001:4860:4860::8844"]
+
+[profiles.local-pihole]
+display_name = "Local Pi-hole / Router"
+mode = "static"
+ipv4 = ["192.168.1.2"]
+ipv6 = []
+
+# ---------------------------------------------------------------------------
+# Optional ICS Quick-Pair Presets (used in Phase 3)
+# ---------------------------------------------------------------------------
+# Prefer interface GUIDs from `nettoggle-rs --status --json`.
+#
+# [[ics_presets]]
+# name = "Wi-Fi to USB Ethernet"
+# public_adapter_guid = "00000000-0000-0000-0000-000000000000"
+# private_adapter_guid = "00000000-0000-0000-0000-000000000000"
