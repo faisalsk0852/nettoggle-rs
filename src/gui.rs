@@ -462,11 +462,6 @@ impl DashboardWindow {
             if let Some(d) = slot.borrow_mut().as_mut() {
                 d.footer_status = text.to_owned();
                 set_text(d.status_label, text);
-                match d.tab_index {
-                    1 => set_text(d.lbl_prof_feedback, text),
-                    3 => set_text(d.lbl_settings_feedback, text),
-                    _ => {}
-                }
             }
         });
     }
@@ -664,7 +659,7 @@ fn build_controls(
         "Network Adapters",
         "DNS Profiles",
         "Internet Sharing (ICS)",
-        "Snapshots & Settings",
+        "Snapshots && Settings",
     ]
     .iter()
     .enumerate()

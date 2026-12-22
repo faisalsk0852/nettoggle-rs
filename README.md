@@ -1,32 +1,113 @@
 # NetToggle RS
 
-A lightweight, single-binary Windows utility (GUI + System Tray + CLI) built in Rust for inspecting network adapters, switching DNS profiles, managing Internet Connection Sharing (ICS), bouncing wedged adapters, flushing DNS, and monitoring link drops.
+A lightweight, single-binary Windows utility (**GUI + System Tray + CLI**) written in Rust for inspecting network adapters, switching DNS profiles, managing Internet Connection Sharing (ICS), bouncing wedged adapters, flushing DNS, and monitoring link drops.
 
-## Highlights
+- **Single standalone executable (~1.7 MB)** — zero Electron, zero WebView2, zero external assets.
+- **Native Windows 10/11 UI** — Common Controls v6, Per-Monitor DPI v2 scaling, embedded icon, and event-driven IP Helper callbacks (`NotifyIpInterfaceChange` / `NotifyUnicastIpAddressChange`) with zero polling CPU usage.
+- **Safe & reversible** — Atomic pre-change snapshots, one-click rollback, active-uplink reset confirmation, partial-failure ICS rollback, and full `--dry-run` support.
+- **Least privilege** — Runs inspection, GUI, tray rendering, and link monitoring as a standard user; prompts for UAC elevation (`runas`) only on mutating actions.
 
-- **Standalone native Windows app (~1.7 MB):** Zero Electron or WebView2 bloat. Uses native Win32 Common Controls v6, Per-Monitor DPI v2 scaling, embedded icon/manifest, and event-driven IP Helper callbacks (`NotifyIpInterfaceChange` / `NotifyUnicastIpAddressChange`) with zero polling loops.
-- **GUI & System Tray (no CLI required):**
-  - **Network Adapters:** Live status, link speed, IPv4/IPv6 addresses, default gateways, active DNS servers, DNS mode (`DHCP` vs `Static`), loopback toggle, one-click DNS apply, and guarded **Reset Adapter**.
-  - **DNS Profiles (Add / Edit / Remove):** Manage custom IPv4/IPv6 or DHCP profiles right inside the GUI, with quick-fill buttons for AdGuard DNS (Ad-Blocker & Family), Cloudflare, Quad9, and Google. Saves atomically to `%APPDATA%\NetToggle\config.toml` and updates the tray menu immediately.
-  - **Internet Sharing (ICS):** Pair Public and Private adapters via COM `INetSharingManager` on a dedicated MTA worker thread, with automatic rollback on partial failure and clear `SharedAccess` error messages.
-  - **Snapshots & Settings:** Atomic pre-change snapshot backups (`%APPDATA%\NetToggle\snapshots\last.json`), one-click rollback, link-drop/recovery notification toggles, active-uplink reset confirmation, configurable auto-revert timeout, debounce window, and a **Create Desktop Shortcut** button.
-- **Least privilege:** Runs inspection, GUI, tray rendering, and link-drop monitoring as a standard user. Requests UAC elevation (`runas`) only for single mutating actions.
-- **Safe scripting & dry-run CLI:** Supports `--status`, `--json`, `--watch`, `--dry-run`, `--apply-dns`, `--restore-snapshot`, `--ics-enable`, `--ics-disable`, `--reset-adapter` (guarded with `--confirm-active-uplink`), and `--flush-dns`.
+---
 
-## Quick Start
+## Screenshots
 
-1. Download `nettoggle-rs.exe` from the [Releases](../../releases) page (or build from source below).
-2. Double-click `nettoggle-rs.exe` to open the Dashboard GUI and system tray icon — no console window appears.
-   - **Left-click** the tray icon to reopen the Dashboard.
-   - **Right-click** the tray icon for quick DNS, ICS, Flush DNS, Restore Snapshot, Reload Config, Open Config, View Logs, and Quit actions.
-   - Closing the window (`X`) minimizes to the tray; relaunching brings the existing window to the front (single-instance guard).
-3. Optional: go to **Snapshots & Settings → Create Desktop Shortcut**.
+### Network Adapters
+Live link status, speed, IPv4/IPv6 addresses, gateways, active DNS servers, DNS mode (`DHCP` vs `Static`), one-click DNS apply, and guarded adapter reset.
 
-## Configuration
+![NetToggle RS — Network Adapters](docs/screenshots/adapters.png)
 
-Profiles and preferences live at `%APPDATA%\NetToggle\config.toml` (see [config.example.toml](config.example.toml)):
+### DNS Profiles (Add / Edit / Remove)
+Manage custom IPv4/IPv6 or DHCP DNS profiles right inside the GUI, with one-click quick-fill buttons for **AdGuard Ads**, **AdGuard Family**, **Cloudflare**, **Quad9**, and **Google**.
+
+![NetToggle RS — DNS Profiles](docs/screenshots/dns-profiles.png)
+
+### Internet Sharing (ICS)
+Pair a public (internet-facing) adapter and private (shared LAN/USB/hotspot) adapter via COM `INetSharingManager`, with automatic rollback if the second step fails.
+
+![NetToggle RS — Internet Sharing (ICS)](docs/screenshots/ics.png)
+
+### Snapshots & Settings
+Inspect and restore your last pre-change snapshot, open config or logs, customize link notifications and auto-revert timers, and create a Desktop shortcut in one click.
+
+![NetToggle RS — Snapshots & Settings](docs/screenshots/settings.png)
+
+---
+
+## Setup Guide (Windows 10 / 11)
+
+### Step 1 — Get the app
+
+**Option A: Download the ready-to-run executable**
+1. Open the [Releases](https://github.com/faisalsk0852/nettoggle-rs/releases) page (or build from source below).
+2. Download `nettoggle-rs.exe` and place it in a permanent folder, for example `C:\Tools\NetToggle\nettoggle-rs.exe`.
+
+> **SmartScreen note:** Because this open-source build is not commercially code-signed yet, Windows SmartScreen may show *"Windows protected your PC"*. Click **More info → Run anyway** (or build from source yourself below).
+
+**Option B: Build from source**
+Requires **Rust 1.85+** on Windows 10/11 (MSVC or MinGW-w64 GNU toolchain; on GNU targets `windres` embeds the icon and Common Controls v6 manifest automatically):
+
+```powershell
+git clone https://github.com/faisalsk0852/nettoggle-rs.git
+cd nettoggle-rs
+cargo test
+cargo build --release
+```
+
+The standalone release binary is created at `target\release\nettoggle-rs.exe` (`opt-level = "s"`, `lto = true`, `codegen-units = 1`, `strip = true`, `panic = "abort"`).
+
+---
+
+### Step 2 — Launch (no CLI needed)
+
+1. Double-click `nettoggle-rs.exe` — the Dashboard window opens immediately with **no console window**.
+2. Go to **Snapshots & Settings → Create Desktop Shortcut** to place a `NetToggle RS` shortcut on your Desktop.
+3. Optional auto-start on login: press `Win + R`, type `shell:startup`, and copy the `NetToggle RS` shortcut there (add `--minimized` to the shortcut Target if you want it to start hidden in the tray).
+
+**Tray icon controls:**
+- **Left-click** the system tray icon (check the `^` overflow arrow near the clock) to reopen the Dashboard.
+- **Right-click** the tray icon for quick access to **Open NetToggle RS...**, per-adapter DNS pickers, **Reset Adapter**, **Internet Sharing (ICS)**, **Flush DNS Cache**, **Restore Last Snapshot**, **Reload Config**, **Open Config**, **View Logs**, and **Quit**.
+- **Icon colors:** Green = primary link Up · Amber = Up with ICS active · Red = primary link Down · Slate = no non-loopback adapters.
+- Clicking `X` on the Dashboard **hides it to the tray** so link-drop monitoring keeps running. Opening the shortcut while it is already running brings the existing window to the front (single-instance guard).
+
+---
+
+### Step 3 — Common tasks
+
+#### Add, edit, or remove a custom DNS profile
+1. Open the **DNS Profiles** tab.
+2. Either click a **Quick-fill** button (**AdGuard Ads**, **AdGuard Family**, **Cloudflare**, **Quad9**, **Google**), select an existing row to edit, or click **New / Clear**.
+3. Enter a **Profile Key** (lowercase letters, digits, `-`, or `_`), **Display Name**, **Mode** (`Static` or `DHCP`), and comma-separated **IPv4** / optional **IPv6** servers.
+4. Click **Save Profile** — NetToggle RS validates every address, writes `%APPDATA%\NetToggle\config.toml` atomically, and updates both the **Network Adapters** dropdown and **System Tray** menu immediately.
+5. To switch your live adapter, select it on the **Network Adapters** tab, choose your profile, and click **Apply DNS** (a snapshot is automatically saved first).
+
+#### Restore your previous DNS settings
+- Click **Restore Snapshot** in the top header bar (or **Snapshots & Settings → Restore Last Snapshot**, or right-click the tray icon → **Restore Last Snapshot**).
+
+#### Toggle Internet Connection Sharing (ICS)
+1. Ensure you have **two distinct adapters** (e.g., Wi-Fi + USB Ethernet) and the Windows `SharedAccess` service is enabled.
+2. Open the **Internet Sharing (ICS)** tab, choose **Public Adapter** (internet source) and **Private Adapter** (share target), and click **Enable Sharing**.
+3. Click **Disable ICS** to clear sharing cleanly from all adapters.
+
+#### Reset a wedged adapter
+1. Select the adapter on the **Network Adapters** tab and click **Reset Adapter**.
+2. If the adapter carries the active default route, NetToggle RS asks for confirmation first and monitors link recovery up to the configured **Auto-revert timeout** (default `15` seconds).
+
+---
+
+## Configuration File
+
+Profiles and preferences are stored in `%APPDATA%\NetToggle\config.toml` (template: [config.example.toml](config.example.toml)).
 
 ```toml
+[general]
+debounce_ms = 350
+reset_revert_timeout_secs = 15
+confirm_active_uplink_reset = true
+notify_on_link_drop = true
+notify_on_link_up = false
+log_level = "info"
+snapshot_path = ""
+
 [profiles.adguard]
 display_name = "AdGuard DNS (Ad-Blocker)"
 mode = "static"
@@ -34,11 +115,13 @@ ipv4 = ["94.140.14.14", "94.140.15.15"]
 ipv6 = ["2a10:50c0::ad1:ff", "2a10:50c0::ad2:ff"]
 ```
 
-You can add, edit, or delete profiles directly in the **DNS Profiles** tab without editing TOML by hand.
+You can edit this file directly (click **Open Config File**, then **Reload Config** in the tray menu) or manage everything from the GUI.
 
-## CLI Reference
+---
 
-When invoked from PowerShell or Command Prompt with CLI flags, NetToggle RS attaches to the parent console:
+## CLI Reference (Optional)
+
+When invoked from PowerShell or Command Prompt with flags, NetToggle RS attaches to the parent console:
 
 ```powershell
 .\nettoggle-rs.exe --status                         # Formatted adapter, DNS, and ICS table
@@ -52,16 +135,16 @@ When invoked from PowerShell or Command Prompt with CLI flags, NetToggle RS atta
 .\nettoggle-rs.exe --minimized                      # Start hidden in the system tray
 ```
 
-## Build From Source (Windows)
+---
 
-Requires Rust 1.85+ (recommended: latest stable) on Windows 10/11 (MSVC or MinGW-w64 GNU toolchain; `windres` embeds the icon and Common Controls v6 manifest on GNU targets).
+## Troubleshooting
 
-```powershell
-cargo test
-cargo build --release
-```
+- **UAC prompt on DNS / ICS / Reset:** Normal when running as a standard user. Only that single mutation runs elevated; the GUI and tray remain unprivileged.
+- **ICS says `SharedAccess` is unavailable:** Open `services.msc`, locate **Internet Connection Sharing (ICS)** (`SharedAccess`), set Startup type to *Manual* or *Automatic*, and retry. Virtual switches (Hyper-V/WSL) may conflict with ICS on the same adapter.
+- **Changes made in `config.toml` aren't showing up:** Right-click the tray icon → **Reload Config**.
+- **Logs location:** `%APPDATA%\NetToggle\logs\nettoggle.log` (or click **Open Logs Folder**).
 
-The standalone release binary is written to `target\release\nettoggle-rs.exe` (`opt-level = "s"`, `lto = true`, `codegen-units = 1`, `strip = true`, `panic = "abort"`).
+---
 
 ## Architecture
 
