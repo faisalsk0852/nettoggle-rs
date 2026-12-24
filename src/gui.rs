@@ -1,8 +1,9 @@
-//! Native Windows tabbed dashboard GUI for NetToggle RS.
+//! Native Windows dashboard GUI for NetToggle RS.
 //!
-//! Uses Common Controls v6 visual styles, Per-Monitor DPI v2 scaling, ClearType Segoe UI
-//! typography, and a custom-painted status header banner. Closing the window hides it to
-//! the system tray so zero-CPU background link monitoring continues uninterrupted.
+//! Styled with a dark command header (`#0B1120 -> #1E293B`), light slate canvas (`#F1F5F9`),
+//! crisp white rounded cards (`#FFFFFF`), teal primary accents (`#005C55` / `#0F766E`),
+//! custom-drawn owner-draw buttons/tabs/toggles, and double-buffered GDI card tables.
+//! Zero Electron, zero WebView2, zero extra dependencies — keeps the binary under 2 MB.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -13,61 +14,76 @@ use std::sync::{Arc, Mutex, PoisonError};
 use anyhow::{Context, Result};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreatePen, CreateSolidBrush,
-    DEFAULT_CHARSET, DEFAULT_PITCH, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER,
-    DeleteObject, DrawTextW, Ellipse, EndPaint, FF_DONTCARE, FW_BOLD, FW_NORMAL, FW_SEMIBOLD,
-    FillRect, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
-    PS_SOLID, RoundRect, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    BeginPaint, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleBitmap,
+    CreateCompatibleDC, CreateFontW, CreatePen, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH,
+    DT_CENTER, DT_EDITCONTROL, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
+    DT_VCENTER, DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FF_DONTCARE,
+    FW_BOLD, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD, FillRect, HBRUSH, HDC, HFONT, HGDIOBJ,
+    InvalidateRect, LineTo, MoveToEx, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, RoundRect,
+    SRCCOPY, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
-    BST_CHECKED, BST_UNCHECKED, ICC_LISTVIEW_CLASSES, ICC_TAB_CLASSES, ICC_WIN95_CLASSES,
-    INITCOMMONCONTROLSEX, InitCommonControlsEx, LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW,
-    LVIF_TEXT, LVITEMW, LVM_DELETEALLITEMS, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW, LVM_INSERTITEMW,
-    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMTEXTW, LVN_ITEMCHANGED, LVNI_SELECTED,
-    LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL, NMHDR,
-    TCIF_TEXT, TCITEMW, TCM_GETCURSEL, TCM_INSERTITEMW, TCM_SETCURSEL, TCN_SELCHANGE,
+    DRAWITEMSTRUCT, ICC_STANDARD_CLASSES, ICC_WIN95_CLASSES, INITCOMMONCONTROLSEX,
+    InitCommonControlsEx, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED,
 };
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CB_ADDSTRING,
-    CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWNLIST, CBS_HASSTRINGS,
-    CreateWindowExW, DefWindowProcW, DestroyWindow, ES_AUTOHSCROLL, ES_NUMBER, GetClientRect,
-    GetWindowTextLengthW, GetWindowTextW, HICON, IDC_ARROW, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED,
-    LoadCursorW, LoadImageW, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO, MessageBoxW, MoveWindow,
-    RegisterClassW, SW_HIDE, SW_RESTORE, SW_SHOW, SendMessageW, SetForegroundWindow,
-    SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND,
-    WM_CTLCOLORSTATIC, WM_NOTIFY, WM_PAINT, WM_SETFONT, WM_SETICON, WNDCLASSW, WS_BORDER, WS_CHILD,
-    WS_CLIPCHILDREN, WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    AdjustWindowRectEx, BS_OWNERDRAW, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL,
+    CBN_SELCHANGE, CBS_DROPDOWNLIST, CBS_HASSTRINGS, CreateWindowExW, DefWindowProcW,
+    DestroyWindow, ES_AUTOHSCROLL, ES_NUMBER, GetClientRect, GetWindowTextLengthW, GetWindowTextW,
+    HICON, IDC_ARROW, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, LoadCursorW, LoadImageW,
+    MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO, MessageBoxW, RegisterClassW, SW_HIDE, SW_RESTORE,
+    SW_SHOW, SendMessageW, SetForegroundWindow, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DRAWITEM,
+    WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_PAINT, WM_SETFONT, WM_SETICON, WNDCLASSW,
+    WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
+    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::PCWSTR;
 
 use crate::adapters::{str_to_utf16_nul, u16_buf_to_string};
-use crate::config::AppConfig;
+use crate::config::{AppConfig, is_valid_doh_template, is_valid_dot_host};
 use crate::snapshot::Snapshot;
 use crate::system::is_process_elevated;
 use crate::traits::{
-    AdapterDnsConfig, AdapterInfo, DnsConfig, DnsFamilyConfig, IcsState, format_link_speed,
-    select_primary_adapter,
+    AdapterDnsConfig, AdapterInfo, DnsConfig, DnsFamilyConfig, DohMode, DohSettings, DotMode,
+    DotSettings, IcsState, format_link_speed, select_primary_adapter,
 };
+use crate::updater::{ReleaseInfo, UpdateUiState};
 
 const DASHBOARD_CLASS: &str = "NetToggleRsDashboard";
 const DASHBOARD_TITLE: &str = "NetToggle RS — Network, DNS & ICS Manager";
 
+/// Logical client canvas size at 96 DPI.
+const CLIENT_W: i32 = 1104;
+const CLIENT_H: i32 = 708;
+
 /// Window message notifying `TrayRuntime` that the GUI queued one or more [`GuiCommand`] values.
 pub const WM_GUI_COMMAND: u32 = WM_APP + 11;
 
+// Win32 edit margin message (`EC_LEFTMARGIN | EC_RIGHTMARGIN`).
+const EM_SETMARGINS: u32 = 0x00D3;
+const EC_LEFTMARGIN: usize = 0x0001;
+const EC_RIGHTMARGIN: usize = 0x0002;
+
+// ---------------------------------------------------------------------------
 // Control IDs
+// ---------------------------------------------------------------------------
 const ID_BTN_HDR_REFRESH: usize = 1001;
 const ID_BTN_HDR_FLUSH: usize = 1002;
 const ID_BTN_HDR_RESTORE: usize = 1003;
-const ID_TAB_MAIN: usize = 1010;
+const ID_BTN_HDR_UPDATE: usize = 1004;
 
-// Tab 0: Adapters
-const ID_LV_ADAPTERS: usize = 2001;
+const ID_TAB_ADAPTERS: usize = 1010;
+const ID_TAB_PROFILES: usize = 1011;
+const ID_TAB_ICS: usize = 1012;
+const ID_TAB_SETTINGS: usize = 1013;
+
+// Tab 0: Network Adapters
 const ID_CHK_LOOPBACK: usize = 2002;
 const ID_CB_ADAPTER_PROFILE: usize = 2003;
 const ID_BTN_ADAPTER_APPLY: usize = 2004;
@@ -75,7 +91,6 @@ const ID_BTN_ADAPTER_RESET: usize = 2005;
 const ID_BTN_ADAPTER_REFRESH: usize = 2006;
 
 // Tab 1: DNS Profiles
-const ID_LV_PROFILES: usize = 3001;
 const ID_BTN_PRESET_ADGUARD: usize = 3010;
 const ID_BTN_PRESET_ADGUARD_FAM: usize = 3011;
 const ID_BTN_PRESET_CLOUDFLARE: usize = 3012;
@@ -86,10 +101,16 @@ const ID_ED_PROF_NAME: usize = 3021;
 const ID_CB_PROF_MODE: usize = 3022;
 const ID_ED_PROF_IPV4: usize = 3023;
 const ID_ED_PROF_IPV6: usize = 3024;
+const ID_CB_PROF_DOH_MODE: usize = 3025;
+const ID_ED_PROF_DOH_TEMPLATE: usize = 3026;
+const ID_CB_PROF_DOT_MODE: usize = 3027;
+const ID_ED_PROF_DOT_HOST: usize = 3028;
 const ID_BTN_PROF_SAVE: usize = 3030;
 const ID_BTN_PROF_NEW: usize = 3031;
 const ID_BTN_PROF_DELETE: usize = 3032;
 const ID_BTN_PROF_APPLY: usize = 3033;
+const ID_BTN_PROF_TEST: usize = 3034;
+const ID_BTN_PROF_TEST_ALL: usize = 3035;
 
 // Tab 2: ICS
 const ID_CB_ICS_PUBLIC: usize = 4001;
@@ -102,28 +123,71 @@ const ID_BTN_SET_RESTORE: usize = 5001;
 const ID_BTN_SET_OPEN_CFG: usize = 5002;
 const ID_BTN_SET_OPEN_LOGS: usize = 5003;
 const ID_BTN_SET_SHORTCUT: usize = 5004;
+const ID_BTN_SET_RESTORE_INIT: usize = 5005;
+const ID_BTN_SET_CHECK_UPDATE: usize = 5006;
+const ID_BTN_SET_INSTALL_UPDATE: usize = 5007;
 const ID_CHK_NOTIFY_DROP: usize = 5010;
 const ID_CHK_NOTIFY_UP: usize = 5011;
 const ID_CHK_CONFIRM_UPLINK: usize = 5012;
 const ID_ED_REVERT_SECS: usize = 5013;
 const ID_ED_DEBOUNCE_MS: usize = 5014;
+const ID_ED_RESTART_WAIT_MS: usize = 5015;
 const ID_BTN_SET_SAVE: usize = 5020;
 
+// ---------------------------------------------------------------------------
+// Design System Color Tokens (matching the Stitch reference palette)
+// ---------------------------------------------------------------------------
 const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
 }
 
-const COLOR_HEADER_BG: COLORREF = rgb(15, 23, 42);
-const COLOR_HEADER_TEXT: COLORREF = rgb(248, 250, 252);
-const COLOR_HEADER_SUB: COLORREF = rgb(203, 213, 225);
-const COLOR_PAGE_BG: COLORREF = rgb(248, 250, 252);
-const COLOR_FOOTER_BG: COLORREF = rgb(241, 245, 249);
+const COLOR_CMD_BAR: COLORREF = rgb(11, 17, 32); // #0B1120
+const COLOR_CMD_BAR_END: COLORREF = rgb(30, 41, 59); // #1E293B
+const COLOR_CMD_BORDER: COLORREF = rgb(51, 65, 85); // #334155
+const COLOR_CMD_TEXT: COLORREF = rgb(248, 250, 252); // #F8FAFC
+const COLOR_CMD_MUTED: COLORREF = rgb(148, 163, 184); // #94A3B8
+
+const COLOR_PRIMARY: COLORREF = rgb(0, 92, 85); // #005C55
+const COLOR_PRIMARY_HOVER: COLORREF = rgb(15, 118, 110); // #0F766E
+const COLOR_PRIMARY_SOFT: COLORREF = rgb(230, 244, 242); // soft teal tint
+const COLOR_PRIMARY_BADGE_BG: COLORREF = rgb(224, 242, 240);
+
+const COLOR_SECONDARY_SOFT: COLORREF = rgb(219, 225, 255); // #DBE1FF
+const COLOR_SECONDARY_TEXT: COLORREF = rgb(0, 23, 75); // #00174B
+const COLOR_ROW_SELECTED: COLORREF = rgb(238, 242, 255); // soft #DBE1FF/40
+
+const COLOR_PAGE_BG: COLORREF = rgb(241, 245, 249); // #F1F5F9
+const COLOR_CARD_BG: COLORREF = rgb(255, 255, 255); // #FFFFFF
+const COLOR_INSET_BG: COLORREF = rgb(248, 250, 252); // #F8FAFC
+const COLOR_NEUTRAL_BG: COLORREF = rgb(238, 242, 246); // #EEF2F6
+const COLOR_BORDER: COLORREF = rgb(226, 232, 240); // #E2E8F0
+const COLOR_BORDER_STRONG: COLORREF = rgb(203, 213, 225); // #CBD5E1
+const COLOR_SHADOW: COLORREF = rgb(226, 232, 240); // subtle elevation border
+
+const COLOR_TEXT_MAIN: COLORREF = rgb(15, 23, 42); // #0F172A
+const COLOR_TEXT_MUTED: COLORREF = rgb(71, 85, 105); // #475569
+const COLOR_TEXT_OUTLINE: COLORREF = rgb(100, 116, 139); // #64748B
+
+const COLOR_SUCCESS: COLORREF = rgb(21, 128, 61); // #15803D
+const COLOR_SUCCESS_BG: COLORREF = rgb(220, 252, 231); // #DCFCE7
+const COLOR_SUCCESS_TEXT: COLORREF = rgb(20, 83, 45); // #14532D
+
+const COLOR_WARNING: COLORREF = rgb(180, 83, 9); // #B45309
+const COLOR_WARNING_BG: COLORREF = rgb(254, 243, 199); // #FEF3C7
+const COLOR_WARNING_TEXT: COLORREF = rgb(120, 53, 15); // #78350F
+
+const COLOR_ERROR: COLORREF = rgb(186, 26, 26); // #BA1A1A
+const COLOR_ERROR_BG: COLORREF = rgb(255, 218, 214); // #FFDAD6
+const COLOR_ERROR_TEXT: COLORREF = rgb(147, 0, 10); // #93000A
+
 const COLOR_STATUS_UP: COLORREF = rgb(34, 197, 94);
 const COLOR_STATUS_ICS: COLORREF = rgb(245, 158, 11);
 const COLOR_STATUS_DOWN: COLORREF = rgb(239, 68, 68);
 const COLOR_STATUS_NONE: COLORREF = rgb(100, 116, 139);
-const COLOR_BADGE_BG: COLORREF = rgb(30, 41, 59);
-const COLOR_TEXT_MAIN: COLORREF = rgb(15, 23, 42);
+
+// ---------------------------------------------------------------------------
+// Public API (unchanged from v0.2.0)
+// ---------------------------------------------------------------------------
 
 /// Commands emitted from the Dashboard GUI back to `TrayRuntime`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -137,7 +201,7 @@ pub enum GuiCommand {
         /// Profile key.
         profile: String,
     },
-    /// Reset (bounce) the adapter identified by GUID.
+    /// Restart (bounce) the adapter identified by GUID.
     ResetAdapter {
         /// Normalized adapter GUID.
         guid: String,
@@ -155,6 +219,15 @@ pub enum GuiCommand {
     FlushDns,
     /// Restore DNS settings from the last snapshot.
     RestoreSnapshot,
+    /// Restore DNS settings from the immutable initial backup snapshot (`initial.json`).
+    RestoreInitialSnapshot,
+    /// Measure UDP/53 query latency for one DNS profile.
+    TestProfileLatency {
+        /// Normalized profile key.
+        key: String,
+    },
+    /// Measure UDP/53 query latency for every static DNS profile.
+    TestAllLatencies,
     /// Add or update a DNS profile and persist atomically to `config.toml`.
     SaveProfile {
         /// Profile key.
@@ -167,6 +240,14 @@ pub enum GuiCommand {
         ipv4: String,
         /// Comma-separated IPv6 list.
         ipv6: String,
+        /// Optional DoH encryption mode.
+        doh_mode: DohMode,
+        /// Optional HTTPS DoH template URL.
+        doh_template: String,
+        /// Optional DoT encryption mode (`netsh dnsclient`, Windows 11 24H2+).
+        dot_mode: DotMode,
+        /// Optional DoT hostname (`host` or `host:853`).
+        dot_host: String,
     },
     /// Remove a DNS profile from `config.toml`.
     DeleteProfile {
@@ -179,10 +260,12 @@ pub enum GuiCommand {
         notify_drop: bool,
         /// Notify on link recovery.
         notify_up: bool,
-        /// Confirm active uplink reset.
+        /// Confirm active uplink restart.
         confirm_uplink: bool,
         /// Auto-revert timeout seconds (`0` disables).
         revert_secs: u64,
+        /// Delay between disable and enable during Restart Adapter (ms).
+        restart_wait_ms: u64,
         /// Notification debounce window milliseconds.
         debounce_ms: u64,
     },
@@ -192,6 +275,13 @@ pub enum GuiCommand {
     OpenLogs,
     /// Create a Desktop shortcut pointing directly at this executable.
     CreateDesktopShortcut,
+    /// Check GitHub Releases for a newer version.
+    CheckForUpdates,
+    /// Download, verify, install, and relaunch an available release.
+    InstallUpdate {
+        /// Release metadata returned by GitHub Releases.
+        release: ReleaseInfo,
+    },
 }
 
 /// Snapshot of state pushed into the dashboard window when refreshing.
@@ -210,6 +300,8 @@ pub struct DashboardState<'a> {
     pub snapshot_path: &'a Path,
     /// Loaded last snapshot if present.
     pub last_snapshot: Option<&'a Snapshot>,
+    /// Loaded immutable initial backup snapshot if present.
+    pub initial_snapshot: Option<&'a Snapshot>,
 }
 
 /// Shared queue receiving [`GuiCommand`] values from the dashboard window procedure.
@@ -248,6 +340,37 @@ impl Drop for GdiObjectGuard {
     }
 }
 
+/// Cached profile row rendered in Tab 1 and referenced by Tab 0 preview.
+#[derive(Clone, Debug)]
+struct CachedProfile {
+    key: String,
+    display_name: String,
+    config: DnsConfig,
+    doh: DohSettings,
+    dot: DotSettings,
+    last_latency_ms: Option<u32>,
+    last_latency_tested_unix: Option<u64>,
+}
+
+struct FontPack {
+    headline: HFONT,
+    _headline_g: GdiObjectGuard,
+    title: HFONT,
+    _title_g: GdiObjectGuard,
+    body: HFONT,
+    _body_g: GdiObjectGuard,
+    body_semi: HFONT,
+    _body_semi_g: GdiObjectGuard,
+    small: HFONT,
+    _small_g: GdiObjectGuard,
+    small_bold: HFONT,
+    _small_bold_g: GdiObjectGuard,
+    mono: HFONT,
+    _mono_g: GdiObjectGuard,
+    mono_bold: HFONT,
+    _mono_bold_g: GdiObjectGuard,
+}
+
 struct DashboardInternals {
     hwnd: HWND,
     notify_hwnd: HWND,
@@ -255,69 +378,80 @@ struct DashboardInternals {
     dpi: u32,
     elevated: bool,
 
-    // GDI resources
-    _font_title: GdiObjectGuard,
-    font_ui: HFONT,
-    _font_ui_guard: GdiObjectGuard,
-    font_title: HFONT,
-    font_small: HFONT,
-    _font_small_guard: GdiObjectGuard,
-    bg_brush: HBRUSH,
-    _bg_brush_guard: GdiObjectGuard,
-    footer_brush: HBRUSH,
-    _footer_brush_guard: GdiObjectGuard,
+    fonts: FontPack,
+    white_brush: HBRUSH,
+    _white_brush_g: GdiObjectGuard,
 
-    // Banner display strings
-    banner_title: String,
+    // Banner & footer state
     banner_subtitle: String,
     banner_color: COLORREF,
     footer_status: String,
 
-    // Shared controls
-    tab_ctrl: HWND,
-    status_label: HWND,
+    // Tab navigation
     tab_index: usize,
+    tab_buttons: [HWND; 4],
+    btn_hdr_update: HWND,
     populating: bool,
 
-    // Tab 0: Adapters
+    // Tab 0: Network Adapters
     tab0_controls: Vec<HWND>,
-    lv_adapters: HWND,
-    chk_loopback: HWND,
     cb_adapter_profile: HWND,
+    show_loopback: bool,
+    selected_adapter_idx: usize,
+    adapters_scroll: usize,
     visible_adapter_guids: Vec<String>,
     profile_keys: Vec<String>,
 
     // Tab 1: DNS Profiles
     tab1_controls: Vec<HWND>,
-    lv_profiles: HWND,
     ed_prof_key: HWND,
     ed_prof_name: HWND,
     cb_prof_mode: HWND,
     ed_prof_ipv4: HWND,
     ed_prof_ipv6: HWND,
-    lbl_prof_feedback: HWND,
-    profile_list_keys: Vec<String>,
-    cached_profiles: Vec<(String, String, DnsConfig)>,
+    cb_prof_doh_mode: HWND,
+    ed_prof_doh_template: HWND,
+    cb_prof_dot_mode: HWND,
+    ed_prof_dot_host: HWND,
+    selected_profile_idx: Option<usize>,
+    profiles_scroll: usize,
+    prof_feedback: String,
+    prof_feedback_is_error: bool,
+    cached_profiles: Vec<CachedProfile>,
 
     // Tab 2: ICS
     tab2_controls: Vec<HWND>,
-    lbl_ics_status: HWND,
     cb_ics_public: HWND,
     cb_ics_private: HWND,
     btn_ics_disable: HWND,
     ics_adapter_guids: Vec<String>,
+    ics_service_available: bool,
+    ics_active: bool,
+    ics_public_label: String,
+    ics_private_label: String,
 
     // Tab 3: Snapshots & Settings
     tab3_controls: Vec<HWND>,
-    lbl_snapshot_info: HWND,
-    chk_notify_drop: HWND,
-    chk_notify_up: HWND,
-    chk_confirm_uplink: HWND,
+    btn_set_restore: HWND,
+    btn_set_restore_init: HWND,
+    btn_set_check_update: HWND,
+    btn_set_install_update: HWND,
+    update_state: UpdateUiState,
     ed_revert_secs: HWND,
+    ed_restart_wait_ms: HWND,
     ed_debounce_ms: HWND,
-    lbl_settings_feedback: HWND,
+    notify_drop: bool,
+    notify_up: bool,
+    confirm_uplink: bool,
+    snapshot_path_str: String,
+    last_snap_reason: Option<String>,
+    last_snap_time: Option<String>,
+    last_snap_adapters: usize,
+    init_snap_info: Option<String>,
+    has_initial_snap: bool,
+    has_last_snap: bool,
 
-    // Cached state for loopback re-filtering
+    // Cached state
     cached_adapters: Vec<AdapterInfo>,
     cached_dns: Vec<(String, AdapterDnsConfig)>,
 }
@@ -378,17 +512,27 @@ impl DashboardWindow {
         // SAFETY: `class_name` is NUL-terminated and live during registration.
         unsafe { RegisterClassW(&wnd_class) };
 
-        let win_w = 960;
-        let win_h = 650;
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+        let mut wr = RECT {
+            left: 0,
+            top: 0,
+            right: CLIENT_W,
+            bottom: CLIENT_H,
+        };
+        // SAFETY: Computes exact outer window size for the target client area.
+        let _ = unsafe { AdjustWindowRectEx(&mut wr, style, false, WINDOW_EX_STYLE::default()) };
+        let win_w = wr.right - wr.left;
+        let win_h = wr.bottom - wr.top;
+
         // SAFETY: Creates the top-level dashboard window owned by this thread.
         let hwnd = unsafe {
             CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 PCWSTR::from_raw(class_name.as_ptr()),
                 PCWSTR::from_raw(title.as_ptr()),
-                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-                120,
+                style,
                 90,
+                60,
                 win_w,
                 win_h,
                 None,
@@ -397,107 +541,184 @@ impl DashboardWindow {
                 None,
             )
         }
-        .context("CreateWindowExW failed for NetToggle RS dashboard")?;
+        .context("CreateWindowExW failed for dashboard window")?;
 
-        // Attach embedded icon to both taskbar (big) and caption bar (small).
         if !app_icon.0.is_null() {
-            // SAFETY: Valid HWND and shared icon handle.
+            // SAFETY: Associates embedded application icon with window titlebar and taskbar.
             unsafe {
-                let _ = SendMessageW(
-                    hwnd,
-                    WM_SETICON,
-                    Some(WPARAM(1)),
-                    Some(LPARAM(app_icon.0 as isize)),
-                );
                 let _ = SendMessageW(
                     hwnd,
                     WM_SETICON,
                     Some(WPARAM(0)),
                     Some(LPARAM(app_icon.0 as isize)),
                 );
+                let _ = SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(1)),
+                    Some(LPARAM(app_icon.0 as isize)),
+                );
             }
         }
 
-        // SAFETY: Queries monitor DPI for the newly created window.
+        // SAFETY: Queries monitor DPI for this top-level window.
         let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
-        let scaled_w = scale(960, dpi);
-        let scaled_h = scale(650, dpi);
-        // SAFETY: Sizes client/window cleanly to match current monitor DPI.
-        let _ = unsafe { MoveWindow(hwnd, 120, 90, scaled_w, scaled_h, false) };
+        if dpi != 96 {
+            let mut wr_dpi = RECT {
+                left: 0,
+                top: 0,
+                right: scale(CLIENT_W, dpi),
+                bottom: scale(CLIENT_H, dpi),
+            };
+            // SAFETY: Adjusts outer window bounds to match scaled DPI client area.
+            let _ = unsafe {
+                AdjustWindowRectEx(&mut wr_dpi, style, false, WINDOW_EX_STYLE::default())
+            };
+            // SAFETY: Resizes window once right after creation for crisp HiDPI rendering.
+            let _ = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    wr_dpi.right - wr_dpi.left,
+                    wr_dpi.bottom - wr_dpi.top,
+                    windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
+                        | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
+                )
+            };
+        }
 
         let internals = build_controls(hwnd, hinstance, notify_hwnd, commands, dpi)?;
         DASHBOARD_CELL.with(|slot| {
             *slot.borrow_mut() = Some(Box::new(internals));
         });
 
-        let handle = Self { hwnd };
+        switch_tab_global(0);
+
         if show_immediately {
-            handle.show_and_focus();
+            // SAFETY: Standard Win32 show/focus.
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                let _ = SetForegroundWindow(hwnd);
+            }
         }
-        Ok(handle)
+
+        Ok(Self { hwnd })
     }
 
     /// Shows, restores, and brings the dashboard window to the foreground.
     pub fn show_and_focus(&self) {
-        // SAFETY: Standard window show/restore/focus calls on the owning UI thread.
+        // SAFETY: Standard Win32 window restore and activation.
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_RESTORE);
             let _ = ShowWindow(self.hwnd, SW_SHOW);
             let _ = SetForegroundWindow(self.hwnd);
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
     }
 
-    /// Updates all tabs, header banner, and dropdowns from the latest runtime state.
+    /// Refreshes displayed adapter, DNS profile, ICS, snapshot, and settings state.
     pub fn update_state(&self, state: &DashboardState<'_>) {
         DASHBOARD_CELL.with(|slot| {
-            if let Some(d) = slot.borrow_mut().as_mut() {
+            if let Ok(mut guard) = slot.try_borrow_mut()
+                && let Some(d) = guard.as_mut()
+            {
                 apply_state(d, state);
             }
         });
+        // SAFETY: Schedules double-buffered repaint of custom header, cards, badges, and tables.
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
     }
 
-    /// Displays an inline status/feedback message in the bottom strip and active tab.
-    pub fn set_feedback(&self, text: &str) {
+    /// Displays a status feedback message in the bottom bar (and tab 1 when relevant).
+    pub fn set_feedback(&self, message: &str) {
         DASHBOARD_CELL.with(|slot| {
-            if let Some(d) = slot.borrow_mut().as_mut() {
-                d.footer_status = text.to_owned();
-                set_text(d.status_label, text);
+            if let Ok(mut guard) = slot.try_borrow_mut()
+                && let Some(d) = guard.as_mut()
+            {
+                d.footer_status = message.to_owned();
+                if d.tab_index == 1 {
+                    d.prof_feedback = message.to_owned();
+                    d.prof_feedback_is_error = message.starts_with("Could not")
+                        || message.starts_with("Invalid")
+                        || message.starts_with("Enter ")
+                        || message.starts_with("Select ");
+                }
             }
         });
+        // SAFETY: Schedules repaint for updated footer/feedback text.
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
     }
 
-    /// Destroys the dashboard window and frees its thread-local GDI resources.
+    /// Updates software-update controls in the command header and Settings tab.
+    pub fn set_update_state(&self, state: UpdateUiState) {
+        DASHBOARD_CELL.with(|slot| {
+            if let Ok(mut guard) = slot.try_borrow_mut()
+                && let Some(d) = guard.as_mut()
+            {
+                d.update_state = state;
+                sync_update_buttons(d);
+            }
+        });
+        // SAFETY: Repaints status copy and header layout immediately.
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    /// Destroys the dashboard window and clears thread-local UI state.
     pub fn destroy(&self) {
         DASHBOARD_CELL.with(|slot| {
-            drop(slot.borrow_mut().take());
+            let _ = slot.borrow_mut().take();
         });
-        // SAFETY: `self.hwnd` belongs to this thread.
-        let _ = unsafe { DestroyWindow(self.hwnd) };
+        if !self.hwnd.0.is_null() {
+            // SAFETY: Best-effort destroy during shutdown; safe if already destroyed.
+            let _ = unsafe { DestroyWindow(self.hwnd) };
+        }
     }
 }
 
+impl Drop for DashboardWindow {
+    fn drop(&mut self) {
+        self.destroy();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DPI, Font, and Control Builders
+// ---------------------------------------------------------------------------
+
 fn enable_dpi_awareness() {
-    // SAFETY: Best-effort call before window creation; ignored if already set by manifest.
-    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    // SAFETY: Best-effort opt-in to Per-Monitor DPI v2 before creating windows.
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
 }
 
 fn init_common_controls() {
     let icc = INITCOMMONCONTROLSEX {
-        dwSize: u32::try_from(std::mem::size_of::<INITCOMMONCONTROLSEX>()).unwrap_or(8),
-        dwICC: ICC_WIN95_CLASSES | ICC_LISTVIEW_CLASSES | ICC_TAB_CLASSES,
+        dwSize: u32::try_from(size_of::<INITCOMMONCONTROLSEX>()).unwrap_or(0),
+        dwICC: ICC_WIN95_CLASSES | ICC_STANDARD_CLASSES,
     };
-    // SAFETY: `icc` is properly initialized with its struct size.
-    let _ = unsafe { InitCommonControlsEx(&icc) };
+    // SAFETY: Initializes standard Common Controls v6 classes.
+    unsafe {
+        let _ = InitCommonControlsEx(&icc);
+    }
 }
 
-const fn scale(px: i32, dpi: u32) -> i32 {
-    (px * dpi as i32 + 48) / 96
+fn scale(px: i32, dpi: u32) -> i32 {
+    ((px as i64 * dpi as i64 + 48) / 96) as i32
 }
 
-fn make_font(pt_height: i32, weight: i32, dpi: u32) -> (HFONT, GdiObjectGuard) {
-    let height = -((pt_height * dpi as i32 + 36) / 72);
-    let face = str_to_utf16_nul("Segoe UI", "font_face").unwrap_or_else(|_| vec![0]);
-    // SAFETY: `face` is NUL-terminated; returns an owned `HFONT` stored in `GdiObjectGuard`.
+fn make_font(name: &str, px: i32, weight: i32, dpi: u32) -> Result<(HFONT, GdiObjectGuard)> {
+    let wide = str_to_utf16_nul(name, "font_name")?;
+    let height = -scale(px, dpi);
+    // SAFETY: `wide` is NUL-terminated and live for `CreateFontW`.
     let font = unsafe {
         CreateFontW(
             height,
@@ -512,21 +733,47 @@ fn make_font(pt_height: i32, weight: i32, dpi: u32) -> (HFONT, GdiObjectGuard) {
             OUT_DEFAULT_PRECIS,
             CLIP_DEFAULT_PRECIS,
             CLEARTYPE_QUALITY,
-            u32::from(DEFAULT_PITCH.0) | u32::from(FF_DONTCARE.0),
-            PCWSTR::from_raw(face.as_ptr()),
+            DEFAULT_PITCH.0 as u32 | FF_DONTCARE.0 as u32,
+            PCWSTR::from_raw(wide.as_ptr()),
         )
     };
-    (font, GdiObjectGuard(HGDIOBJ(font.0)))
+    Ok((font, GdiObjectGuard(HGDIOBJ(font.0))))
+}
+
+fn make_fonts(dpi: u32) -> Result<FontPack> {
+    let (headline, _headline_g) = make_font("Segoe UI", 19, FW_SEMIBOLD.0 as i32, dpi)?;
+    let (title, _title_g) = make_font("Segoe UI", 15, FW_SEMIBOLD.0 as i32, dpi)?;
+    let (body, _body_g) = make_font("Segoe UI", 13, FW_NORMAL.0 as i32, dpi)?;
+    let (body_semi, _body_semi_g) = make_font("Segoe UI", 13, FW_SEMIBOLD.0 as i32, dpi)?;
+    let (small, _small_g) = make_font("Segoe UI", 12, FW_NORMAL.0 as i32, dpi)?;
+    let (small_bold, _small_bold_g) = make_font("Segoe UI", 11, FW_BOLD.0 as i32, dpi)?;
+    let (mono, _mono_g) = make_font("Consolas", 12, FW_NORMAL.0 as i32, dpi)?;
+    let (mono_bold, _mono_bold_g) = make_font("Consolas", 13, FW_MEDIUM.0 as i32, dpi)?;
+    Ok(FontPack {
+        headline,
+        _headline_g,
+        title,
+        _title_g,
+        body,
+        _body_g,
+        body_semi,
+        _body_semi_g,
+        small,
+        _small_g,
+        small_bold,
+        _small_bold_g,
+        mono,
+        _mono_g,
+        mono_bold,
+        _mono_bold_g,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
-fn create_ctrl(
+fn create_owner_btn(
     parent: HWND,
     hinstance: HINSTANCE,
-    class: &str,
-    text: &str,
-    style: WINDOW_STYLE,
-    ex_style: WINDOW_EX_STYLE,
+    caption: &str,
     x: i32,
     y: i32,
     w: i32,
@@ -535,15 +782,15 @@ fn create_ctrl(
     font: HFONT,
     dpi: u32,
 ) -> Result<HWND> {
-    let cls = str_to_utf16_nul(class, "ctrl_class")?;
-    let txt = str_to_utf16_nul(text, "ctrl_text")?;
-    // SAFETY: Creates a child control belonging to `parent`.
+    let cls = str_to_utf16_nul("BUTTON", "btn_cls")?;
+    let txt = str_to_utf16_nul(caption, "btn_txt")?;
+    // SAFETY: Creates an owner-drawn button child control owned by `parent`.
     let hwnd = unsafe {
         CreateWindowExW(
-            ex_style,
+            WINDOW_EX_STYLE::default(),
             PCWSTR::from_raw(cls.as_ptr()),
             PCWSTR::from_raw(txt.as_ptr()),
-            WS_CHILD | WS_VISIBLE | style,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32),
             scale(x, dpi),
             scale(y, dpi),
             scale(w, dpi),
@@ -556,9 +803,115 @@ fn create_ctrl(
             None,
         )
     }
-    .with_context(|| format!("failed to create child control `{class}`"))?;
+    .with_context(|| format!("failed to create button `{caption}`"))?;
+    // SAFETY: Assigns font owned by `DashboardInternals`.
+    unsafe {
+        let _ = SendMessageW(
+            hwnd,
+            WM_SETFONT,
+            Some(WPARAM(font.0 as usize)),
+            Some(LPARAM(1)),
+        );
+    }
+    Ok(hwnd)
+}
 
-    // SAFETY: Assigns the shared Segoe UI font owned by `DashboardInternals`.
+#[allow(clippy::too_many_arguments)]
+fn create_edit(
+    parent: HWND,
+    hinstance: HINSTANCE,
+    text: &str,
+    extra_style: u32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    id: usize,
+    font: HFONT,
+    dpi: u32,
+) -> Result<HWND> {
+    let cls = str_to_utf16_nul("EDIT", "edit_cls")?;
+    let txt = str_to_utf16_nul(text, "edit_txt")?;
+    // Flat borderless edit; rounded `#E2E8F0` frame is painted directly around it in `WM_PAINT`.
+    // SAFETY: Creates a child EDIT control owned by `parent`.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            PCWSTR::from_raw(cls.as_ptr()),
+            PCWSTR::from_raw(txt.as_ptr()),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32 | extra_style),
+            scale(x + 8, dpi),
+            scale(y + 5, dpi),
+            scale(w - 16, dpi),
+            scale(h - 10, dpi),
+            Some(parent),
+            Some(windows::Win32::UI::WindowsAndMessaging::HMENU(
+                id as *mut std::ffi::c_void,
+            )),
+            Some(hinstance),
+            None,
+        )
+    }
+    .with_context(|| format!("failed to create edit control id={id}"))?;
+    let margin = scale(2, dpi) as usize;
+    // SAFETY: Assigns font and inner margins to child EDIT.
+    unsafe {
+        let _ = SendMessageW(
+            hwnd,
+            WM_SETFONT,
+            Some(WPARAM(font.0 as usize)),
+            Some(LPARAM(1)),
+        );
+        let _ = SendMessageW(
+            hwnd,
+            EM_SETMARGINS,
+            Some(WPARAM(EC_LEFTMARGIN | EC_RIGHTMARGIN)),
+            Some(LPARAM(((margin << 16) | margin) as isize)),
+        );
+    }
+    Ok(hwnd)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_combo(
+    parent: HWND,
+    hinstance: HINSTANCE,
+    x: i32,
+    y: i32,
+    w: i32,
+    drop_h: i32,
+    id: usize,
+    font: HFONT,
+    dpi: u32,
+) -> Result<HWND> {
+    let cls = str_to_utf16_nul("COMBOBOX", "cb_cls")?;
+    let empty = str_to_utf16_nul("", "cb_empty")?;
+    // SAFETY: Creates a child dropdown list COMBOBOX owned by `parent`.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            PCWSTR::from_raw(cls.as_ptr()),
+            PCWSTR::from_raw(empty.as_ptr()),
+            WS_CHILD
+                | WS_VISIBLE
+                | WS_TABSTOP
+                | WS_VSCROLL
+                | WS_BORDER
+                | WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32),
+            scale(x, dpi),
+            scale(y, dpi),
+            scale(w, dpi),
+            scale(drop_h, dpi),
+            Some(parent),
+            Some(windows::Win32::UI::WindowsAndMessaging::HMENU(
+                id as *mut std::ffi::c_void,
+            )),
+            Some(hinstance),
+            None,
+        )
+    }
+    .with_context(|| format!("failed to create combobox id={id}"))?;
+    // SAFETY: Assigns font owned by `DashboardInternals`.
     unsafe {
         let _ = SendMessageW(
             hwnd,
@@ -577,1080 +930,965 @@ fn build_controls(
     commands: Arc<GuiCommandQueue>,
     dpi: u32,
 ) -> Result<DashboardInternals> {
-    let (font_title, _font_title) = make_font(15, FW_BOLD.0 as i32, dpi);
-    let (font_ui, _font_ui_guard) = make_font(9, FW_NORMAL.0 as i32, dpi);
-    let (font_small, _font_small_guard) = make_font(8, FW_NORMAL.0 as i32, dpi);
-    let (font_btn_bold, _font_btn_keep) = make_font(9, FW_SEMIBOLD.0 as i32, dpi);
-    // Keep bold font alive by storing in `_font_title`? Actually use `font_ui` on buttons
-    // to avoid dropping `_font_btn_keep` early.
-    drop(_font_btn_keep);
-    let _ = font_btn_bold;
+    let fonts = make_fonts(dpi)?;
+    // SAFETY: Creates a persistent white brush for native edit/combo backgrounds.
+    let white_brush = unsafe { CreateSolidBrush(COLOR_CARD_BG) };
+    let _white_brush_g = GdiObjectGuard(HGDIOBJ(white_brush.0));
 
-    // SAFETY: GDI brushes wrapped in RAII `GdiObjectGuard`.
-    let bg_brush = unsafe { CreateSolidBrush(COLOR_PAGE_BG) };
-    let _bg_brush_guard = GdiObjectGuard(HGDIOBJ(bg_brush.0));
-    let footer_brush = unsafe { CreateSolidBrush(COLOR_FOOTER_BG) };
-    let _footer_brush_guard = GdiObjectGuard(HGDIOBJ(footer_brush.0));
-
-    // Header action buttons (positioned on the right of the dark slate banner)
-    let _ = create_ctrl(
+    // Header command buttons (always visible)
+    let _ = create_owner_btn(
         hwnd,
         hinstance,
-        "BUTTON",
         "Refresh",
-        WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_TABSTOP,
-        WINDOW_EX_STYLE::default(),
-        604,
-        24,
-        90,
-        30,
+        720,
+        20,
+        96,
+        36,
         ID_BTN_HDR_REFRESH,
-        font_ui,
+        fonts.body_semi,
         dpi,
     )?;
-    let _ = create_ctrl(
+    let _ = create_owner_btn(
         hwnd,
         hinstance,
-        "BUTTON",
         "Flush DNS",
-        WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_TABSTOP,
-        WINDOW_EX_STYLE::default(),
-        702,
-        24,
-        98,
-        30,
+        826,
+        20,
+        104,
+        36,
         ID_BTN_HDR_FLUSH,
-        font_ui,
+        fonts.body_semi,
         dpi,
     )?;
-    let _ = create_ctrl(
+    let _ = create_owner_btn(
         hwnd,
         hinstance,
-        "BUTTON",
         "Restore Snapshot",
-        WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_TABSTOP,
-        WINDOW_EX_STYLE::default(),
-        808,
-        24,
-        124,
-        30,
+        940,
+        20,
+        140,
+        36,
         ID_BTN_HDR_RESTORE,
-        font_ui,
+        fonts.body_semi,
         dpi,
     )?;
 
-    // Main tab strip
-    let tab_ctrl = create_ctrl(
+    // Conditional header "Update Now" pill (hidden until a newer release is found)
+    let btn_hdr_update = create_owner_btn(
         hwnd,
         hinstance,
-        "SysTabControl32",
-        "",
-        WS_TABSTOP,
-        WINDOW_EX_STYLE::default(),
-        16,
-        90,
-        916,
-        30,
-        ID_TAB_MAIN,
-        font_ui,
+        "Update Now",
+        584,
+        20,
+        126,
+        36,
+        ID_BTN_HDR_UPDATE,
+        fonts.body_semi,
         dpi,
     )?;
-    for (idx, label) in [
-        "Network Adapters",
-        "DNS Profiles",
-        "Internet Sharing (ICS)",
-        "Snapshots && Settings",
-    ]
-    .iter()
-    .enumerate()
-    {
-        insert_tab(tab_ctrl, idx, label);
+    // SAFETY: Hidden by default so header stays clean when already up to date.
+    unsafe {
+        let _ = ShowWindow(btn_hdr_update, SW_HIDE);
     }
+
+    // Navigation pill tabs (always visible)
+    let btn_tab0 = create_owner_btn(
+        hwnd,
+        hinstance,
+        "Network Adapters",
+        24,
+        84,
+        156,
+        34,
+        ID_TAB_ADAPTERS,
+        fonts.body_semi,
+        dpi,
+    )?;
+    let btn_tab1 = create_owner_btn(
+        hwnd,
+        hinstance,
+        "DNS Profiles",
+        188,
+        84,
+        124,
+        34,
+        ID_TAB_PROFILES,
+        fonts.body_semi,
+        dpi,
+    )?;
+    let btn_tab2 = create_owner_btn(
+        hwnd,
+        hinstance,
+        "Internet Sharing (ICS)",
+        320,
+        84,
+        178,
+        34,
+        ID_TAB_ICS,
+        fonts.body_semi,
+        dpi,
+    )?;
+    let btn_tab3 = create_owner_btn(
+        hwnd,
+        hinstance,
+        "Snapshots & Settings",
+        506,
+        84,
+        170,
+        34,
+        ID_TAB_SETTINGS,
+        fonts.body_semi,
+        dpi,
+    )?;
+    let tab_buttons = [btn_tab0, btn_tab1, btn_tab2, btn_tab3];
 
     // --- Tab 0: Network Adapters ---
-    let mut tab0_controls = Vec::new();
-    let lv_adapters = create_ctrl(
+    let chk_loopback = create_owner_btn(
         hwnd,
         hinstance,
-        "SysListView32",
-        "",
-        WINDOW_STYLE(LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS) | WS_BORDER | WS_TABSTOP,
-        WS_EX_CLIENTEDGE,
-        16,
-        132,
-        916,
-        372,
-        ID_LV_ADAPTERS,
-        font_ui,
-        dpi,
-    )?;
-    configure_listview(
-        lv_adapters,
-        &[
-            ("Adapter", scale(125, dpi)),
-            ("Status", scale(75, dpi)),
-            ("Speed", scale(85, dpi)),
-            ("IPv4", scale(115, dpi)),
-            ("IPv6", scale(140, dpi)),
-            ("Gateway", scale(110, dpi)),
-            ("Active DNS", scale(155, dpi)),
-            ("DNS Mode", scale(95, dpi)),
-        ],
-    );
-    tab0_controls.push(lv_adapters);
-
-    let chk_loopback = create_ctrl(
-        hwnd,
-        hinstance,
-        "BUTTON",
-        "Show loopback adapters",
-        WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
-        WINDOW_EX_STYLE::default(),
-        16,
-        516,
-        190,
-        24,
-        ID_CHK_LOOPBACK,
-        font_ui,
-        dpi,
-    )?;
-    tab0_controls.push(chk_loopback);
-
-    let lbl_dns_pick = create_ctrl(
-        hwnd,
-        hinstance,
-        "STATIC",
-        "DNS Profile:",
-        WINDOW_STYLE::default(),
-        WINDOW_EX_STYLE::default(),
-        230,
-        520,
-        78,
-        22,
-        0,
-        font_ui,
-        dpi,
-    )?;
-    tab0_controls.push(lbl_dns_pick);
-
-    let cb_adapter_profile = create_ctrl(
-        hwnd,
-        hinstance,
-        "COMBOBOX",
-        "",
-        WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32) | WS_VSCROLL | WS_TABSTOP,
-        WINDOW_EX_STYLE::default(),
-        312,
-        515,
-        230,
-        220,
-        ID_CB_ADAPTER_PROFILE,
-        font_ui,
-        dpi,
-    )?;
-    tab0_controls.push(cb_adapter_profile);
-
-    let btn_apply = create_ctrl(
-        hwnd,
-        hinstance,
-        "BUTTON",
-        "Apply DNS",
-        WINDOW_STYLE(BS_DEFPUSHBUTTON as u32) | WS_TABSTOP,
-        WINDOW_EX_STYLE::default(),
-        556,
-        513,
-        112,
-        30,
-        ID_BTN_ADAPTER_APPLY,
-        font_ui,
-        dpi,
-    )?;
-    tab0_controls.push(btn_apply);
-
-    let btn_reset = create_ctrl(
-        hwnd,
-        hinstance,
-        "BUTTON",
-        "Reset Adapter",
-        WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_TABSTOP,
-        WINDOW_EX_STYLE::default(),
-        678,
-        513,
-        120,
-        30,
-        ID_BTN_ADAPTER_RESET,
-        font_ui,
-        dpi,
-    )?;
-    tab0_controls.push(btn_reset);
-
-    let btn_refresh = create_ctrl(
-        hwnd,
-        hinstance,
-        "BUTTON",
-        "Refresh List",
-        WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_TABSTOP,
-        WINDOW_EX_STYLE::default(),
-        808,
-        513,
+        "Show loopback",
+        436,
+        264,
         124,
-        30,
+        26,
+        ID_CHK_LOOPBACK,
+        fonts.small,
+        dpi,
+    )?;
+    let btn_adapter_refresh = create_owner_btn(
+        hwnd,
+        hinstance,
+        "Refresh List",
+        572,
+        261,
+        120,
+        32,
         ID_BTN_ADAPTER_REFRESH,
-        font_ui,
+        fonts.body_semi,
         dpi,
     )?;
-    tab0_controls.push(btn_refresh);
-
-    let lbl_tab0_hint = create_ctrl(
+    let cb_adapter_profile = create_combo(
         hwnd,
         hinstance,
-        "STATIC",
-        "Tip: Select an adapter above to switch DNS or reset it. Standard users are prompted for UAC only when changing settings.",
-        WINDOW_STYLE::default(),
-        WINDOW_EX_STYLE::default(),
-        16,
-        554,
-        900,
-        20,
-        0,
-        font_small,
+        752,
+        352,
+        308,
+        240,
+        ID_CB_ADAPTER_PROFILE,
+        fonts.body,
         dpi,
     )?;
-    tab0_controls.push(lbl_tab0_hint);
-
-    // --- Tab 1: DNS Profiles (Add / Edit / Remove) ---
-    let mut tab1_controls = Vec::new();
-    let lv_profiles = create_ctrl(
+    let btn_adapter_apply = create_owner_btn(
         hwnd,
         hinstance,
-        "SysListView32",
-        "",
-        WINDOW_STYLE(LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS) | WS_BORDER | WS_TABSTOP,
-        WS_EX_CLIENTEDGE,
-        16,
-        132,
-        916,
-        186,
-        ID_LV_PROFILES,
-        font_ui,
+        "Apply DNS",
+        752,
+        542,
+        308,
+        38,
+        ID_BTN_ADAPTER_APPLY,
+        fonts.body_semi,
         dpi,
     )?;
-    configure_listview(
-        lv_profiles,
-        &[
-            ("Key", scale(130, dpi)),
-            ("Display Name", scale(205, dpi)),
-            ("Mode", scale(75, dpi)),
-            ("IPv4 Servers", scale(215, dpi)),
-            ("IPv6 Servers", scale(275, dpi)),
-        ],
-    );
-    tab1_controls.push(lv_profiles);
-
-    let lbl_quick = create_ctrl(
+    let btn_adapter_reset = create_owner_btn(
         hwnd,
         hinstance,
-        "STATIC",
-        "Quick-fill:",
-        WINDOW_STYLE::default(),
-        WINDOW_EX_STYLE::default(),
-        16,
-        334,
-        70,
-        22,
-        0,
-        font_ui,
+        "Restart Adapter",
+        752,
+        590,
+        308,
+        36,
+        ID_BTN_ADAPTER_RESET,
+        fonts.body_semi,
         dpi,
     )?;
-    tab1_controls.push(lbl_quick);
+    let tab0_controls = vec![
+        chk_loopback,
+        btn_adapter_refresh,
+        cb_adapter_profile,
+        btn_adapter_apply,
+        btn_adapter_reset,
+    ];
 
-    for (i, (id, label)) in [
-        (ID_BTN_PRESET_ADGUARD, "AdGuard Ads"),
-        (ID_BTN_PRESET_ADGUARD_FAM, "AdGuard Family"),
-        (ID_BTN_PRESET_CLOUDFLARE, "Cloudflare"),
-        (ID_BTN_PRESET_QUAD9, "Quad9"),
-        (ID_BTN_PRESET_GOOGLE, "Google"),
-    ]
-    .iter()
-    .enumerate()
-    {
-        let btn = create_ctrl(
-            hwnd,
-            hinstance,
-            "BUTTON",
-            label,
-            WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_TABSTOP,
-            WINDOW_EX_STYLE::default(),
-            92 + (i as i32) * 116,
-            329,
-            108,
-            26,
-            *id,
-            font_small,
-            dpi,
-        )?;
-        tab1_controls.push(btn);
-    }
-
-    let lbl_key = create_ctrl(
+    // --- Tab 1: DNS Profiles ---
+    let btn_prof_new = create_owner_btn(
         hwnd,
         hinstance,
-        "STATIC",
-        "Profile Key (a-z, 0-9, -):",
-        WINDOW_STYLE::default(),
-        WINDOW_EX_STYLE::default(),
-        16,
-        372,
-        160,
-        20,
-        0,
-        font_ui,
+        "+ New / Clear",
+        504,
+        156,
+        112,
+        32,
+        ID_BTN_PROF_NEW,
+        fonts.body_semi,
         dpi,
     )?;
-    let ed_prof_key = create_ctrl(
+    let btn_prof_test_all = create_owner_btn(
         hwnd,
         hinstance,
-        "EDIT",
-        "",
-        WINDOW_STYLE(ES_AUTOHSCROLL as u32) | WS_TABSTOP,
-        WS_EX_CLIENTEDGE,
-        180,
-        368,
+        "Test All Pings",
+        44,
+        613,
+        118,
+        28,
+        ID_BTN_PROF_TEST_ALL,
+        fonts.small_bold,
+        dpi,
+    )?;
+    let btn_p1 = create_owner_btn(
+        hwnd,
+        hinstance,
+        "AdGuard Ads",
+        674,
         210,
-        26,
+        84,
+        24,
+        ID_BTN_PRESET_ADGUARD,
+        fonts.small,
+        dpi,
+    )?;
+    let btn_p2 = create_owner_btn(
+        hwnd,
+        hinstance,
+        "AdGuard Fam",
+        764,
+        210,
+        88,
+        24,
+        ID_BTN_PRESET_ADGUARD_FAM,
+        fonts.small,
+        dpi,
+    )?;
+    let btn_p3 = create_owner_btn(
+        hwnd,
+        hinstance,
+        "Cloudflare",
+        858,
+        210,
+        74,
+        24,
+        ID_BTN_PRESET_CLOUDFLARE,
+        fonts.small,
+        dpi,
+    )?;
+    let btn_p4 = create_owner_btn(
+        hwnd,
+        hinstance,
+        "Quad9",
+        938,
+        210,
+        54,
+        24,
+        ID_BTN_PRESET_QUAD9,
+        fonts.small,
+        dpi,
+    )?;
+    let btn_p5 = create_owner_btn(
+        hwnd,
+        hinstance,
+        "Google",
+        998,
+        210,
+        62,
+        24,
+        ID_BTN_PRESET_GOOGLE,
+        fonts.small,
+        dpi,
+    )?;
+
+    let ed_prof_key = create_edit(
+        hwnd,
+        hinstance,
+        "",
+        0,
+        674,
+        258,
+        248,
+        28,
         ID_ED_PROF_KEY,
-        font_ui,
+        fonts.mono,
         dpi,
     )?;
-    let lbl_name = create_ctrl(
+    let cb_prof_mode = create_combo(
         hwnd,
         hinstance,
-        "STATIC",
-        "Display Name:",
-        WINDOW_STYLE::default(),
-        WINDOW_EX_STYLE::default(),
-        412,
-        372,
-        100,
-        20,
-        0,
-        font_ui,
-        dpi,
-    )?;
-    let ed_prof_name = create_ctrl(
-        hwnd,
-        hinstance,
-        "EDIT",
-        "",
-        WINDOW_STYLE(ES_AUTOHSCROLL as u32) | WS_TABSTOP,
-        WS_EX_CLIENTEDGE,
-        516,
-        368,
-        236,
-        26,
-        ID_ED_PROF_NAME,
-        font_ui,
-        dpi,
-    )?;
-    let lbl_mode = create_ctrl(
-        hwnd,
-        hinstance,
-        "STATIC",
-        "Mode:",
-        WINDOW_STYLE::default(),
-        WINDOW_EX_STYLE::default(),
-        768,
-        372,
-        46,
-        20,
-        0,
-        font_ui,
-        dpi,
-    )?;
-    let cb_prof_mode = create_ctrl(
-        hwnd,
-        hinstance,
-        "COMBOBOX",
-        "",
-        WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32) | WS_TABSTOP,
-        WINDOW_EX_STYLE::default(),
-        818,
-        368,
-        114,
+        934,
+        258,
+        126,
         120,
         ID_CB_PROF_MODE,
-        font_ui,
+        fonts.body,
         dpi,
     )?;
     add_combo_item(cb_prof_mode, "Static");
     add_combo_item(cb_prof_mode, "DHCP");
     set_combo_sel(cb_prof_mode, 0);
 
-    let lbl_v4 = create_ctrl(
+    let ed_prof_name = create_edit(
         hwnd,
         hinstance,
-        "STATIC",
-        "IPv4 Servers (comma-sep):",
-        WINDOW_STYLE::default(),
-        WINDOW_EX_STYLE::default(),
-        16,
-        412,
-        160,
-        20,
+        "",
         0,
-        font_ui,
+        674,
+        308,
+        386,
+        28,
+        ID_ED_PROF_NAME,
+        fonts.body,
         dpi,
     )?;
-    let ed_prof_ipv4 = create_ctrl(
+    let ed_prof_ipv4 = create_edit(
         hwnd,
         hinstance,
-        "EDIT",
         "",
-        WINDOW_STYLE(ES_AUTOHSCROLL as u32) | WS_TABSTOP,
-        WS_EX_CLIENTEDGE,
-        180,
-        408,
-        752,
-        26,
+        0,
+        674,
+        358,
+        386,
+        28,
         ID_ED_PROF_IPV4,
-        font_ui,
+        fonts.mono,
         dpi,
     )?;
-
-    let lbl_v6 = create_ctrl(
+    let ed_prof_ipv6 = create_edit(
         hwnd,
         hinstance,
-        "STATIC",
-        "IPv6 Servers (optional):",
-        WINDOW_STYLE::default(),
-        WINDOW_EX_STYLE::default(),
-        16,
-        452,
-        160,
-        20,
-        0,
-        font_ui,
-        dpi,
-    )?;
-    let ed_prof_ipv6 = create_ctrl(
-        hwnd,
-        hinstance,
-        "EDIT",
         "",
-        WINDOW_STYLE(ES_AUTOHSCROLL as u32) | WS_TABSTOP,
-        WS_EX_CLIENTEDGE,
-        180,
-        448,
-        752,
-        26,
+        0,
+        674,
+        408,
+        386,
+        28,
         ID_ED_PROF_IPV6,
-        font_ui,
+        fonts.mono,
         dpi,
     )?;
-
-    let btn_prof_save = create_ctrl(
+    let cb_prof_doh_mode = create_combo(
         hwnd,
         hinstance,
-        "BUTTON",
-        "Save Profile",
-        WINDOW_STYLE(BS_DEFPUSHBUTTON as u32) | WS_TABSTOP,
-        WINDOW_EX_STYLE::default(),
-        16,
-        494,
-        130,
-        32,
-        ID_BTN_PROF_SAVE,
-        font_ui,
-        dpi,
-    )?;
-    let btn_prof_new = create_ctrl(
-        hwnd,
-        hinstance,
-        "BUTTON",
-        "New / Clear",
-        WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_TABSTOP,
-        WINDOW_EX_STYLE::default(),
-        158,
-        494,
-        120,
-        32,
-        ID_BTN_PROF_NEW,
-        font_ui,
-        dpi,
-    )?;
-    let btn_prof_del = create_ctrl(
-        hwnd,
-        hinstance,
-        "BUTTON",
-        "Delete Selected",
-        WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_TABSTOP,
-        WINDOW_EX_STYLE::default(),
-        290,
-        494,
+        674,
+        458,
         136,
-        32,
-        ID_BTN_PROF_DELETE,
-        font_ui,
+        140,
+        ID_CB_PROF_DOH_MODE,
+        fonts.body,
         dpi,
     )?;
-    let btn_prof_apply = create_ctrl(
-        hwnd,
-        hinstance,
-        "BUTTON",
-        "Apply to Selected Adapter",
-        WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_TABSTOP,
-        WINDOW_EX_STYLE::default(),
-        438,
-        494,
-        196,
-        32,
-        ID_BTN_PROF_APPLY,
-        font_ui,
-        dpi,
-    )?;
-    let lbl_prof_feedback = create_ctrl(
-        hwnd,
-        hinstance,
-        "STATIC",
-        "Select a profile above to edit or delete, or enter a new key to add one.",
-        WINDOW_STYLE::default(),
-        WINDOW_EX_STYLE::default(),
-        16,
-        540,
-        916,
-        24,
-        0,
-        font_small,
-        dpi,
-    )?;
-    tab1_controls.extend([
-        lbl_key,
-        ed_prof_key,
-        lbl_name,
-        ed_prof_name,
-        lbl_mode,
-        cb_prof_mode,
-        lbl_v4,
-        ed_prof_ipv4,
-        lbl_v6,
-        ed_prof_ipv6,
-        btn_prof_save,
-        btn_prof_new,
-        btn_prof_del,
-        btn_prof_apply,
-        lbl_prof_feedback,
-    ]);
+    for label in ["Off", "Auto", "On (Fallback)", "Strict"] {
+        add_combo_item(cb_prof_doh_mode, label);
+    }
+    set_combo_sel(cb_prof_doh_mode, 0);
 
-    // --- Tab 2: Internet Sharing (ICS) ---
-    let mut tab2_controls = Vec::new();
-    let lbl_ics_status = create_ctrl(
+    let ed_prof_doh_template = create_edit(
         hwnd,
         hinstance,
-        "STATIC",
-        "ICS Status: Loading...",
-        WINDOW_STYLE::default(),
-        WINDOW_EX_STYLE::default(),
-        24,
-        152,
-        896,
-        30,
-        0,
-        font_ui,
-        dpi,
-    )?;
-    let lbl_pub = create_ctrl(
-        hwnd,
-        hinstance,
-        "STATIC",
-        "Public Adapter (Internet source):",
-        WINDOW_STYLE::default(),
-        WINDOW_EX_STYLE::default(),
-        24,
-        204,
-        240,
-        22,
-        0,
-        font_ui,
-        dpi,
-    )?;
-    let cb_ics_public = create_ctrl(
-        hwnd,
-        hinstance,
-        "COMBOBOX",
         "",
-        WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32) | WS_VSCROLL | WS_TABSTOP,
-        WINDOW_EX_STYLE::default(),
-        270,
-        198,
-        380,
-        220,
+        0,
+        822,
+        458,
+        238,
+        28,
+        ID_ED_PROF_DOH_TEMPLATE,
+        fonts.mono,
+        dpi,
+    )?;
+
+    let cb_prof_dot_mode = create_combo(
+        hwnd,
+        hinstance,
+        674,
+        508,
+        136,
+        140,
+        ID_CB_PROF_DOT_MODE,
+        fonts.body,
+        dpi,
+    )?;
+    for label in ["Off", "Auto", "On (Fallback)", "Strict"] {
+        add_combo_item(cb_prof_dot_mode, label);
+    }
+    set_combo_sel(cb_prof_dot_mode, 0);
+
+    let ed_prof_dot_host = create_edit(
+        hwnd,
+        hinstance,
+        "",
+        0,
+        822,
+        508,
+        238,
+        28,
+        ID_ED_PROF_DOT_HOST,
+        fonts.mono,
+        dpi,
+    )?;
+
+    let btn_prof_del = create_owner_btn(
+        hwnd,
+        hinstance,
+        "Delete",
+        674,
+        594,
+        78,
+        36,
+        ID_BTN_PROF_DELETE,
+        fonts.body_semi,
+        dpi,
+    )?;
+    let btn_prof_test = create_owner_btn(
+        hwnd,
+        hinstance,
+        "Test Ping",
+        760,
+        594,
+        86,
+        36,
+        ID_BTN_PROF_TEST,
+        fonts.body_semi,
+        dpi,
+    )?;
+    let btn_prof_apply = create_owner_btn(
+        hwnd,
+        hinstance,
+        "Apply",
+        854,
+        594,
+        90,
+        36,
+        ID_BTN_PROF_APPLY,
+        fonts.body_semi,
+        dpi,
+    )?;
+    let btn_prof_save = create_owner_btn(
+        hwnd,
+        hinstance,
+        "Save Profile",
+        952,
+        594,
+        108,
+        36,
+        ID_BTN_PROF_SAVE,
+        fonts.body_semi,
+        dpi,
+    )?;
+
+    let tab1_controls = vec![
+        btn_prof_new,
+        btn_prof_test_all,
+        btn_p1,
+        btn_p2,
+        btn_p3,
+        btn_p4,
+        btn_p5,
+        ed_prof_key,
+        cb_prof_mode,
+        ed_prof_name,
+        ed_prof_ipv4,
+        ed_prof_ipv6,
+        cb_prof_doh_mode,
+        ed_prof_doh_template,
+        cb_prof_dot_mode,
+        ed_prof_dot_host,
+        btn_prof_del,
+        btn_prof_test,
+        btn_prof_apply,
+        btn_prof_save,
+    ];
+
+    // --- Tab 2: ICS ---
+    let cb_ics_public = create_combo(
+        hwnd,
+        hinstance,
+        64,
+        376,
+        258,
+        180,
         ID_CB_ICS_PUBLIC,
-        font_ui,
+        fonts.body,
         dpi,
     )?;
-    let lbl_priv = create_ctrl(
+    let cb_ics_private = create_combo(
         hwnd,
         hinstance,
-        "STATIC",
-        "Private Adapter (Share connection to):",
-        WINDOW_STYLE::default(),
-        WINDOW_EX_STYLE::default(),
-        24,
-        250,
-        240,
-        22,
-        0,
-        font_ui,
-        dpi,
-    )?;
-    let cb_ics_private = create_ctrl(
-        hwnd,
-        hinstance,
-        "COMBOBOX",
-        "",
-        WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32) | WS_VSCROLL | WS_TABSTOP,
-        WINDOW_EX_STYLE::default(),
-        270,
-        244,
-        380,
-        220,
+        414,
+        376,
+        258,
+        180,
         ID_CB_ICS_PRIVATE,
-        font_ui,
+        fonts.body,
         dpi,
     )?;
-    let btn_ics_enable = create_ctrl(
+    let btn_ics_enable = create_owner_btn(
         hwnd,
         hinstance,
-        "BUTTON",
         "Enable Sharing",
-        WINDOW_STYLE(BS_DEFPUSHBUTTON as u32) | WS_TABSTOP,
-        WINDOW_EX_STYLE::default(),
-        270,
-        300,
-        146,
-        32,
+        48,
+        532,
+        152,
+        38,
         ID_BTN_ICS_ENABLE,
-        font_ui,
+        fonts.body_semi,
         dpi,
     )?;
-    let btn_ics_disable = create_ctrl(
+    let btn_ics_disable = create_owner_btn(
         hwnd,
         hinstance,
-        "BUTTON",
         "Disable ICS",
-        WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_TABSTOP,
-        WINDOW_EX_STYLE::default(),
-        428,
-        300,
-        130,
-        32,
+        212,
+        532,
+        136,
+        38,
         ID_BTN_ICS_DISABLE,
-        font_ui,
+        fonts.body_semi,
         dpi,
     )?;
-    let lbl_ics_note = create_ctrl(
-        hwnd,
-        hinstance,
-        "STATIC",
-        "Note: ICS requires at least two distinct adapters and the Windows `SharedAccess` service. If the second adapter fails to enable, NetToggle RS automatically rolls back the first adapter.",
-        WINDOW_STYLE::default(),
-        WINDOW_EX_STYLE::default(),
-        24,
-        360,
-        880,
-        46,
-        0,
-        font_small,
-        dpi,
-    )?;
-    tab2_controls.extend([
-        lbl_ics_status,
-        lbl_pub,
+    let tab2_controls = vec![
         cb_ics_public,
-        lbl_priv,
         cb_ics_private,
         btn_ics_enable,
         btn_ics_disable,
-        lbl_ics_note,
-    ]);
+    ];
 
     // --- Tab 3: Snapshots & Settings ---
-    let mut tab3_controls = Vec::new();
-    let lbl_snapshot_info = create_ctrl(
+    let btn_set_restore = create_owner_btn(
         hwnd,
         hinstance,
-        "STATIC",
-        "Last snapshot: None recorded yet.",
-        WINDOW_STYLE::default(),
-        WINDOW_EX_STYLE::default(),
-        24,
-        150,
-        880,
-        48,
-        0,
-        font_ui,
-        dpi,
-    )?;
-    let btn_set_restore = create_ctrl(
-        hwnd,
-        hinstance,
-        "BUTTON",
         "Restore Last Snapshot",
-        WINDOW_STYLE(BS_DEFPUSHBUTTON as u32) | WS_TABSTOP,
-        WINDOW_EX_STYLE::default(),
-        24,
-        208,
-        180,
-        32,
+        44,
+        356,
+        186,
+        34,
         ID_BTN_SET_RESTORE,
-        font_ui,
+        fonts.body_semi,
         dpi,
     )?;
-    let btn_set_cfg = create_ctrl(
+    let btn_set_restore_init = create_owner_btn(
         hwnd,
         hinstance,
-        "BUTTON",
+        "Restore Initial Backup",
+        240,
+        356,
+        184,
+        34,
+        ID_BTN_SET_RESTORE_INIT,
+        fonts.body_semi,
+        dpi,
+    )?;
+    let btn_set_install_update = create_owner_btn(
+        hwnd,
+        hinstance,
+        "Update Now",
+        44,
+        469,
+        228,
+        30,
+        ID_BTN_SET_INSTALL_UPDATE,
+        fonts.body_semi,
+        dpi,
+    )?;
+    let btn_set_check_update = create_owner_btn(
+        hwnd,
+        hinstance,
+        "Check for Updates",
+        44,
+        469,
+        380,
+        30,
+        ID_BTN_SET_CHECK_UPDATE,
+        fonts.body_semi,
+        dpi,
+    )?;
+    let btn_set_cfg = create_owner_btn(
+        hwnd,
+        hinstance,
         "Open Config File",
-        WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_TABSTOP,
-        WINDOW_EX_STYLE::default(),
-        216,
-        208,
-        150,
-        32,
+        44,
+        509,
+        380,
+        36,
         ID_BTN_SET_OPEN_CFG,
-        font_ui,
+        fonts.body_semi,
         dpi,
     )?;
-    let btn_set_logs = create_ctrl(
+    let btn_set_logs = create_owner_btn(
         hwnd,
         hinstance,
-        "BUTTON",
         "Open Logs Folder",
-        WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_TABSTOP,
-        WINDOW_EX_STYLE::default(),
-        378,
-        208,
-        150,
-        32,
+        44,
+        553,
+        380,
+        36,
         ID_BTN_SET_OPEN_LOGS,
-        font_ui,
+        fonts.body_semi,
         dpi,
     )?;
-    let btn_set_shortcut = create_ctrl(
+    let btn_set_shortcut = create_owner_btn(
         hwnd,
         hinstance,
-        "BUTTON",
         "Create Desktop Shortcut",
-        WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_TABSTOP,
-        WINDOW_EX_STYLE::default(),
-        540,
-        208,
-        190,
-        32,
+        44,
+        597,
+        380,
+        36,
         ID_BTN_SET_SHORTCUT,
-        font_ui,
+        fonts.body_semi,
         dpi,
     )?;
 
-    let chk_notify_drop = create_ctrl(
+    let chk_notify_drop = create_owner_btn(
         hwnd,
         hinstance,
-        "BUTTON",
-        "Show notification when a network link drops",
-        WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
-        WINDOW_EX_STYLE::default(),
-        24,
-        276,
-        360,
+        "",
+        1002,
+        259,
+        44,
         24,
         ID_CHK_NOTIFY_DROP,
-        font_ui,
+        fonts.small,
         dpi,
     )?;
-    let chk_notify_up = create_ctrl(
+    let chk_notify_up = create_owner_btn(
         hwnd,
         hinstance,
-        "BUTTON",
-        "Show notification when a network link recovers",
-        WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
-        WINDOW_EX_STYLE::default(),
-        24,
-        308,
-        360,
+        "",
+        1002,
+        325,
+        44,
         24,
         ID_CHK_NOTIFY_UP,
-        font_ui,
+        fonts.small,
         dpi,
     )?;
-    let chk_confirm_uplink = create_ctrl(
+    let chk_confirm_uplink = create_owner_btn(
         hwnd,
         hinstance,
-        "BUTTON",
-        "Ask for confirmation before resetting the active uplink adapter",
-        WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
-        WINDOW_EX_STYLE::default(),
-        24,
-        340,
-        460,
+        "",
+        1002,
+        391,
+        44,
         24,
         ID_CHK_CONFIRM_UPLINK,
-        font_ui,
+        fonts.small,
         dpi,
     )?;
-    let lbl_rev = create_ctrl(
+
+    let ed_revert_secs = create_edit(
         hwnd,
         hinstance,
-        "STATIC",
-        "Auto-revert timeout (seconds, 0 = off):",
-        WINDOW_STYLE::default(),
-        WINDOW_EX_STYLE::default(),
-        24,
-        384,
-        260,
-        22,
-        0,
-        font_ui,
-        dpi,
-    )?;
-    let ed_revert_secs = create_ctrl(
-        hwnd,
-        hinstance,
-        "EDIT",
         "15",
-        WINDOW_STYLE((ES_AUTOHSCROLL | ES_NUMBER) as u32) | WS_TABSTOP,
-        WS_EX_CLIENTEDGE,
-        294,
-        380,
-        90,
-        26,
+        ES_NUMBER as u32,
+        484,
+        494,
+        182,
+        30,
         ID_ED_REVERT_SECS,
-        font_ui,
+        fonts.mono_bold,
         dpi,
     )?;
-    let lbl_deb = create_ctrl(
+    let ed_restart_wait_ms = create_edit(
         hwnd,
         hinstance,
-        "STATIC",
-        "Notification debounce (ms, 50-5000):",
-        WINDOW_STYLE::default(),
-        WINDOW_EX_STYLE::default(),
-        24,
-        422,
-        260,
-        22,
-        0,
-        font_ui,
+        "800",
+        ES_NUMBER as u32,
+        681,
+        494,
+        182,
+        30,
+        ID_ED_RESTART_WAIT_MS,
+        fonts.mono_bold,
         dpi,
     )?;
-    let ed_debounce_ms = create_ctrl(
+    let ed_debounce_ms = create_edit(
         hwnd,
         hinstance,
-        "EDIT",
         "350",
-        WINDOW_STYLE((ES_AUTOHSCROLL | ES_NUMBER) as u32) | WS_TABSTOP,
-        WS_EX_CLIENTEDGE,
-        294,
-        418,
-        90,
-        26,
+        ES_NUMBER as u32,
+        878,
+        494,
+        182,
+        30,
         ID_ED_DEBOUNCE_MS,
-        font_ui,
+        fonts.mono_bold,
         dpi,
     )?;
-    let btn_set_save = create_ctrl(
+    let btn_set_save = create_owner_btn(
         hwnd,
         hinstance,
-        "BUTTON",
         "Save Settings",
-        WINDOW_STYLE(BS_DEFPUSHBUTTON as u32) | WS_TABSTOP,
-        WINDOW_EX_STYLE::default(),
-        24,
-        466,
-        140,
-        32,
+        916,
+        594,
+        144,
+        38,
         ID_BTN_SET_SAVE,
-        font_ui,
+        fonts.body_semi,
         dpi,
     )?;
-    let lbl_settings_feedback = create_ctrl(
-        hwnd,
-        hinstance,
-        "STATIC",
-        "",
-        WINDOW_STYLE::default(),
-        WINDOW_EX_STYLE::default(),
-        180,
-        472,
-        700,
-        24,
-        0,
-        font_small,
-        dpi,
-    )?;
-    tab3_controls.extend([
-        lbl_snapshot_info,
+
+    let tab3_controls = vec![
         btn_set_restore,
+        btn_set_restore_init,
+        btn_set_check_update,
+        btn_set_install_update,
         btn_set_cfg,
         btn_set_logs,
         btn_set_shortcut,
         chk_notify_drop,
         chk_notify_up,
         chk_confirm_uplink,
-        lbl_rev,
         ed_revert_secs,
-        lbl_deb,
+        ed_restart_wait_ms,
         ed_debounce_ms,
         btn_set_save,
-        lbl_settings_feedback,
-    ]);
+    ];
 
-    // Bottom status bar text
-    let status_label = create_ctrl(
-        hwnd,
-        hinstance,
-        "STATIC",
-        "Ready. Closing this window hides NetToggle RS to the system tray.",
-        WINDOW_STYLE::default(),
-        WINDOW_EX_STYLE::default(),
-        16,
-        584,
-        916,
-        22,
-        0,
-        font_small,
-        dpi,
-    )?;
-
-    let mut internals = DashboardInternals {
+    Ok(DashboardInternals {
         hwnd,
         notify_hwnd,
         commands,
         dpi,
         elevated: is_process_elevated(),
-        _font_title,
-        font_ui,
-        _font_ui_guard,
-        font_title,
-        font_small,
-        _font_small_guard,
-        bg_brush,
-        _bg_brush_guard,
-        footer_brush,
-        _footer_brush_guard,
-        banner_title: "NetToggle RS".to_owned(),
+        fonts,
+        white_brush,
+        _white_brush_g,
         banner_subtitle: "Scanning network adapters...".to_owned(),
         banner_color: COLOR_STATUS_NONE,
         footer_status: "Ready. Closing this window hides NetToggle RS to the system tray."
             .to_owned(),
-        tab_ctrl,
-        status_label,
         tab_index: 0,
+        tab_buttons,
+        btn_hdr_update,
         populating: false,
         tab0_controls,
-        lv_adapters,
-        chk_loopback,
         cb_adapter_profile,
+        show_loopback: false,
+        selected_adapter_idx: 0,
+        adapters_scroll: 0,
         visible_adapter_guids: Vec::new(),
         profile_keys: Vec::new(),
         tab1_controls,
-        lv_profiles,
         ed_prof_key,
         ed_prof_name,
         cb_prof_mode,
         ed_prof_ipv4,
         ed_prof_ipv6,
-        lbl_prof_feedback,
-        profile_list_keys: Vec::new(),
+        cb_prof_doh_mode,
+        ed_prof_doh_template,
+        cb_prof_dot_mode,
+        ed_prof_dot_host,
+        selected_profile_idx: None,
+        profiles_scroll: 0,
+        prof_feedback: "Select a profile to edit, test latency, or pick a quick-fill preset."
+            .to_owned(),
+        prof_feedback_is_error: false,
         cached_profiles: Vec::new(),
         tab2_controls,
-        lbl_ics_status,
         cb_ics_public,
         cb_ics_private,
         btn_ics_disable,
         ics_adapter_guids: Vec::new(),
+        ics_service_available: false,
+        ics_active: false,
+        ics_public_label: "None".to_owned(),
+        ics_private_label: "None".to_owned(),
         tab3_controls,
-        lbl_snapshot_info,
-        chk_notify_drop,
-        chk_notify_up,
-        chk_confirm_uplink,
+        btn_set_restore,
+        btn_set_restore_init,
+        btn_set_check_update,
+        btn_set_install_update,
+        update_state: UpdateUiState::Idle,
         ed_revert_secs,
+        ed_restart_wait_ms,
         ed_debounce_ms,
-        lbl_settings_feedback,
+        notify_drop: true,
+        notify_up: false,
+        confirm_uplink: true,
+        snapshot_path_str: String::new(),
+        last_snap_reason: None,
+        last_snap_time: None,
+        last_snap_adapters: 0,
+        init_snap_info: None,
+        has_initial_snap: false,
+        has_last_snap: false,
         cached_adapters: Vec::new(),
         cached_dns: Vec::new(),
-    };
-    switch_tab(&mut internals, 0);
-    Ok(internals)
+    })
+}
+
+fn switch_tab_global(index: usize) {
+    DASHBOARD_CELL.with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut()
+            && let Some(d) = guard.as_mut()
+        {
+            switch_tab(d, index);
+        }
+    });
 }
 
 fn switch_tab(d: &mut DashboardInternals, index: usize) {
-    d.tab_index = index;
-    // SAFETY: Updates selected tab header cleanly.
-    unsafe {
-        let _ = SendMessageW(
-            d.tab_ctrl,
-            TCM_SETCURSEL,
-            Some(WPARAM(index)),
-            Some(LPARAM(0)),
-        );
-    }
+    d.tab_index = index.min(3);
     let groups = [
         &d.tab0_controls,
         &d.tab1_controls,
         &d.tab2_controls,
         &d.tab3_controls,
     ];
-    for (gi, group) in groups.iter().enumerate() {
-        let cmd = if gi == index { SW_SHOW } else { SW_HIDE };
-        for &ctrl in *group {
-            // SAFETY: Shows active tab controls and hides inactive tab controls.
+    for (idx, controls) in groups.iter().enumerate() {
+        let cmd = if idx == d.tab_index { SW_SHOW } else { SW_HIDE };
+        for ctrl in *controls {
+            // SAFETY: Shows/hides child controls owned by our dashboard window.
             unsafe {
-                let _ = ShowWindow(ctrl, cmd);
+                let _ = ShowWindow(*ctrl, cmd);
             }
+        }
+    }
+    if d.tab_index == 3 {
+        sync_update_buttons(d);
+    }
+    // Because the main window uses `WS_CLIPCHILDREN`, explicitly invalidate every
+    // owner-drawn tab button so previously active tabs repaint as inactive immediately.
+    for btn in &d.tab_buttons {
+        // SAFETY: Invalidates valid child tab button owned by this window.
+        unsafe {
+            let _ = InvalidateRect(Some(*btn), None, false);
+        }
+    }
+    // SAFETY: Triggers full double-buffered repaint for new tab layout.
+    unsafe {
+        let _ = InvalidateRect(Some(d.hwnd), None, false);
+    }
+}
+
+fn sync_update_buttons(d: &DashboardInternals) {
+    let dpi = d.dpi;
+    let show_tab3 = d.tab_index == 3;
+    let (avail_ver, busy) = match &d.update_state {
+        UpdateUiState::Available(info) => (Some(info.version.as_str()), false),
+        UpdateUiState::Checking | UpdateUiState::Installing { .. } => (None, true),
+        _ => (None, false),
+    };
+
+    if let Some(ver) = avail_ver {
+        set_text(d.btn_hdr_update, &format!("Update v{ver}"));
+        set_text(d.btn_set_install_update, &format!("Update Now (v{ver})"));
+        set_text(d.btn_set_check_update, "Check Again");
+        // SAFETY: Moves Check Again beside Update Now and shows header pill.
+        unsafe {
+            let _ = ShowWindow(d.btn_hdr_update, SW_SHOW);
+            let _ = EnableWindow(d.btn_hdr_update, true);
+            let _ = InvalidateRect(Some(d.btn_hdr_update), None, false);
+
+            let _ = windows::Win32::UI::WindowsAndMessaging::MoveWindow(
+                d.btn_set_check_update,
+                scale(282, dpi),
+                scale(469, dpi),
+                scale(142, dpi),
+                scale(30, dpi),
+                true,
+            );
+            let _ = ShowWindow(
+                d.btn_set_install_update,
+                if show_tab3 { SW_SHOW } else { SW_HIDE },
+            );
+            let _ = EnableWindow(d.btn_set_install_update, true);
+            let _ = ShowWindow(
+                d.btn_set_check_update,
+                if show_tab3 { SW_SHOW } else { SW_HIDE },
+            );
+            let _ = EnableWindow(d.btn_set_check_update, true);
+            let _ = InvalidateRect(Some(d.btn_set_install_update), None, false);
+            let _ = InvalidateRect(Some(d.btn_set_check_update), None, false);
+        }
+    } else {
+        set_text(
+            d.btn_set_check_update,
+            if matches!(d.update_state, UpdateUiState::Checking) {
+                "Checking..."
+            } else if matches!(d.update_state, UpdateUiState::Installing { .. }) {
+                "Installing Update..."
+            } else {
+                "Check for Updates"
+            },
+        );
+        // SAFETY: Hides header pill and restores full-width Check for Updates button.
+        unsafe {
+            let _ = ShowWindow(d.btn_hdr_update, SW_HIDE);
+            let _ = ShowWindow(d.btn_set_install_update, SW_HIDE);
+            let _ = windows::Win32::UI::WindowsAndMessaging::MoveWindow(
+                d.btn_set_check_update,
+                scale(44, dpi),
+                scale(469, dpi),
+                scale(380, dpi),
+                scale(30, dpi),
+                true,
+            );
+            let _ = ShowWindow(
+                d.btn_set_check_update,
+                if show_tab3 { SW_SHOW } else { SW_HIDE },
+            );
+            let _ = EnableWindow(d.btn_set_check_update, !busy);
+            let _ = InvalidateRect(Some(d.btn_set_check_update), None, false);
         }
     }
 }
 
+// ---------------------------------------------------------------------------
+// State Sync
+// ---------------------------------------------------------------------------
+
 fn apply_state(d: &mut DashboardInternals, state: &DashboardState<'_>) {
     d.populating = true;
-    d.cached_adapters = state.adapters.to_vec();
-    d.cached_dns = state.dns_configs.to_vec();
 
-    let primary = select_primary_adapter(state.adapters);
-    let ics_active = state.ics.public_adapter().is_some() || state.ics.private_adapter().is_some();
-
-    d.banner_color = match primary {
-        None => COLOR_STATUS_NONE,
-        Some(p) if ics_active && p.status.is_up() => COLOR_STATUS_ICS,
-        Some(p) if p.status.is_up() => COLOR_STATUS_UP,
-        Some(_) => COLOR_STATUS_DOWN,
-    };
-    d.banner_subtitle = match primary {
-        Some(p) => {
-            let dns_label = find_dns_cfg(state.dns_configs, &p.id.guid)
-                .map(format_dns_mode_short)
-                .unwrap_or_else(|| "Unknown".to_owned());
-            let speed = format_link_speed(p.link_speed_bps());
-            let ics_tag = if ics_active { "  •  ICS Active" } else { "" };
-            format!(
-                "{}  •  {} ({speed})  •  DNS: {dns_label}{ics_tag}",
-                p.friendly_name, p.status
-            )
-        }
-        None => "No network adapters detected".to_owned(),
-    };
-
-    // Header repaint
-    // SAFETY: Requests repaint of the top banner region.
-    unsafe {
-        let _ = InvalidateRect(Some(d.hwnd), None, true);
-    }
-
-    // Tab 0: Adapters table + profile dropdown
-    populate_adapters_listview(d);
+    let prev_adapter_guid = d.visible_adapter_guids.get(d.selected_adapter_idx).cloned();
     let prev_profile_key = get_combo_sel(d.cb_adapter_profile)
         .and_then(|idx| d.profile_keys.get(idx))
         .cloned();
+    let prev_editor_key = d
+        .selected_profile_idx
+        .and_then(|idx| d.cached_profiles.get(idx))
+        .map(|p| p.key.clone());
+
+    d.cached_adapters = state.adapters.to_vec();
+    d.cached_dns = state.dns_configs.to_vec();
+
+    let non_loopback_count = state.adapters.iter().filter(|a| !a.is_loopback()).count();
+    let primary = select_primary_adapter(state.adapters);
+    let ics_active = state.ics.public_adapter().is_some() || state.ics.private_adapter().is_some();
+
+    match primary {
+        Some(p) => {
+            let speed = format_link_speed(p.link_speed_bps());
+            let dns_mode = find_dns_cfg(&d.cached_dns, &p.id.guid)
+                .map(format_dns_mode_short)
+                .unwrap_or_else(|| {
+                    if p.dhcp_v4_enabled {
+                        "DHCP".to_owned()
+                    } else {
+                        "Static".to_owned()
+                    }
+                });
+            d.banner_subtitle = format!(
+                "{}  •  {} ({speed})  •  DNS: {dns_mode}",
+                p.friendly_name, p.status
+            );
+            d.banner_color = if ics_active && p.status.is_up() {
+                COLOR_STATUS_ICS
+            } else if p.status.is_up() {
+                COLOR_STATUS_UP
+            } else {
+                COLOR_STATUS_DOWN
+            };
+        }
+        None => {
+            d.banner_subtitle = "No active network adapters detected".to_owned();
+            d.banner_color = COLOR_STATUS_NONE;
+        }
+    }
+    let _ = non_loopback_count;
+
+    // Visible adapter list & preserved selection
+    rebuild_visible_adapters(d, prev_adapter_guid.as_deref());
+
+    // Tab 0 DNS profile dropdown
     reset_combo(d.cb_adapter_profile);
     d.profile_keys.clear();
     for (key, spec) in &state.config.profiles {
@@ -1668,46 +1906,48 @@ fn apply_state(d: &mut DashboardInternals, state: &DashboardState<'_>) {
         set_combo_sel(d.cb_adapter_profile, 0);
     }
 
-    // Tab 1: DNS Profiles table
-    clear_listview(d.lv_profiles);
-    d.profile_list_keys.clear();
-    d.cached_profiles.clear();
-    for (row, (key, spec)) in state.config.profiles.iter().enumerate() {
-        let (mode, v4, v6) = match &spec.config {
-            DnsConfig::Dhcp => ("DHCP", "-".to_owned(), "-".to_owned()),
-            DnsConfig::Static { ipv4, ipv6 } => ("Static", join_or_dash(ipv4), join_or_dash(ipv6)),
-        };
-        insert_listview_row(
-            d.lv_profiles,
-            row,
-            &[key, &spec.display_name, mode, &v4, &v6],
-        );
-        d.profile_list_keys.push(key.clone());
-        d.cached_profiles
-            .push((key.clone(), spec.display_name.clone(), spec.config.clone()));
+    // Tab 1 profiles cache (keeps selection stable when pings refresh)
+    d.cached_profiles = state
+        .config
+        .profiles
+        .iter()
+        .map(|(key, spec)| CachedProfile {
+            key: key.clone(),
+            display_name: spec.display_name.clone(),
+            config: spec.config.clone(),
+            doh: spec.doh.clone(),
+            dot: spec.dot.clone(),
+            last_latency_ms: spec.last_latency_ms,
+            last_latency_tested_unix: spec.last_latency_tested_unix,
+        })
+        .collect();
+
+    if let Some(key) = prev_editor_key {
+        d.selected_profile_idx = d.cached_profiles.iter().position(|p| p.key == key);
+    } else if d.selected_profile_idx.is_none() && !d.cached_profiles.is_empty() {
+        d.selected_profile_idx = Some(0);
+        load_selected_profile_into_form(d);
+    }
+    if let Some(idx) = d.selected_profile_idx
+        && idx >= d.cached_profiles.len()
+    {
+        d.selected_profile_idx = None;
     }
 
-    // Tab 2: ICS status & dropdowns
-    let pub_text = state
+    // Tab 2 ICS state
+    d.ics_service_available = state.ics.service_available;
+    d.ics_active = ics_active;
+    d.ics_public_label = state
         .ics
         .public_adapter()
-        .map(|e| format!("{} ({})", e.friendly_name, e.adapter_id.guid))
+        .map(|e| e.friendly_name.clone())
         .unwrap_or_else(|| "None".to_owned());
-    let priv_text = state
+    d.ics_private_label = state
         .ics
         .private_adapter()
-        .map(|e| format!("{} ({})", e.friendly_name, e.adapter_id.guid))
+        .map(|e| e.friendly_name.clone())
         .unwrap_or_else(|| "None".to_owned());
-    let svc_label = if state.ics.service_available {
-        "Available"
-    } else {
-        "Unavailable / Access restricted"
-    };
-    set_text(
-        d.lbl_ics_status,
-        &format!("ICS Service: {svc_label}   •   Public: {pub_text}   →   Private: {priv_text}"),
-    );
-    // SAFETY: Enables/disables the Disable ICS button based on live state.
+    // SAFETY: Enable/disable Disable ICS button based on live state.
     unsafe {
         let _ = EnableWindow(d.btn_ics_disable, ics_active);
     }
@@ -1723,37 +1963,48 @@ fn apply_state(d: &mut DashboardInternals, state: &DashboardState<'_>) {
     }
     if !d.ics_adapter_guids.is_empty() {
         set_combo_sel(d.cb_ics_public, 0);
-        if d.ics_adapter_guids.len() >= 2 {
-            set_combo_sel(d.cb_ics_private, 1);
-        } else {
-            set_combo_sel(d.cb_ics_private, 0);
-        }
+        let priv_idx = if d.ics_adapter_guids.len() >= 2 { 1 } else { 0 };
+        set_combo_sel(d.cb_ics_private, priv_idx);
     }
 
-    // Tab 3: Snapshot & Settings
-    let snap_text = match state.last_snapshot {
-        Some(snap) => format!(
-            "Last snapshot: {}  (reason: {}, {} adapter(s), saved at unix {})",
-            state.snapshot_path.display(),
-            snap.reason,
+    // Tab 3 Snapshot & Settings
+    d.snapshot_path_str = state.snapshot_path.to_string_lossy().into_owned();
+    d.has_last_snap = state.last_snapshot.is_some();
+    if let Some(snap) = state.last_snapshot {
+        d.last_snap_reason = Some(snap.reason.clone());
+        d.last_snap_time = Some(format_unix_utc(snap.created_at_unix_secs));
+        d.last_snap_adapters = snap.adapters.len();
+    } else {
+        d.last_snap_reason = None;
+        d.last_snap_time = None;
+        d.last_snap_adapters = 0;
+    }
+
+    d.has_initial_snap = state.initial_snapshot.is_some();
+    d.init_snap_info = state.initial_snapshot.map(|snap| {
+        format!(
+            "Saved {} • {} adapter(s) ({})",
+            format_unix_utc(snap.created_at_unix_secs),
             snap.adapters.len(),
-            snap.created_at_unix_secs
-        ),
-        None => format!(
-            "No snapshot saved yet. Config file: {}",
-            state.config_path.display()
-        ),
-    };
-    set_text(d.lbl_snapshot_info, &snap_text);
-    set_checkbox(d.chk_notify_drop, state.config.general.notify_on_link_drop);
-    set_checkbox(d.chk_notify_up, state.config.general.notify_on_link_up);
-    set_checkbox(
-        d.chk_confirm_uplink,
-        state.config.general.confirm_active_uplink_reset,
-    );
+            snap.reason
+        )
+    });
+    // SAFETY: Enable restore buttons only when corresponding snapshots exist.
+    unsafe {
+        let _ = EnableWindow(d.btn_set_restore, d.has_last_snap);
+        let _ = EnableWindow(d.btn_set_restore_init, d.has_initial_snap);
+    }
+
+    d.notify_drop = state.config.general.notify_on_link_drop;
+    d.notify_up = state.config.general.notify_on_link_up;
+    d.confirm_uplink = state.config.general.confirm_active_uplink_reset;
     set_text(
         d.ed_revert_secs,
         &state.config.general.reset_revert_timeout_secs.to_string(),
+    );
+    set_text(
+        d.ed_restart_wait_ms,
+        &state.config.general.restart_wait_ms.to_string(),
     );
     set_text(
         d.ed_debounce_ms,
@@ -1763,53 +2014,27 @@ fn apply_state(d: &mut DashboardInternals, state: &DashboardState<'_>) {
     d.populating = false;
 }
 
-fn populate_adapters_listview(d: &mut DashboardInternals) {
-    let show_loopback = get_checkbox(d.chk_loopback);
-    let prev_guid = get_listview_sel(d.lv_adapters)
-        .and_then(|idx| d.visible_adapter_guids.get(idx))
-        .cloned();
-
-    clear_listview(d.lv_adapters);
-    d.visible_adapter_guids.clear();
-
-    for adapter in d
+fn rebuild_visible_adapters(d: &mut DashboardInternals, prefer_guid: Option<&str>) {
+    d.visible_adapter_guids = d
         .cached_adapters
         .iter()
-        .filter(|a| show_loopback || !a.is_loopback())
+        .filter(|a| d.show_loopback || !a.is_loopback())
+        .map(|a| a.id.guid.clone())
+        .collect();
+    if let Some(guid) = prefer_guid
+        && let Some(pos) = d.visible_adapter_guids.iter().position(|g| g == guid)
     {
-        let row = d.visible_adapter_guids.len();
-        let name = if adapter.has_default_route {
-            format!("{} *", adapter.friendly_name)
-        } else {
-            adapter.friendly_name.clone()
-        };
-        let speed = format_link_speed(adapter.link_speed_bps());
-        let v4 = join_or_dash(&adapter.ipv4_addresses);
-        let v6 = join_or_dash(&adapter.ipv6_addresses);
-        let gw = join_or_dash(&adapter.default_gateways);
-        let dns = join_or_dash(&adapter.dns_servers);
-        let mode = find_dns_cfg(&d.cached_dns, &adapter.id.guid)
-            .map(format_dns_mode_short)
-            .unwrap_or_else(|| "-".to_owned());
-
-        insert_listview_row(
-            d.lv_adapters,
-            row,
-            &[
-                &name,
-                &adapter.status.to_string(),
-                &speed,
-                &v4,
-                &v6,
-                &gw,
-                &dns,
-                &mode,
-            ],
-        );
-        d.visible_adapter_guids.push(adapter.id.guid.clone());
+        d.selected_adapter_idx = pos;
+    } else if d.selected_adapter_idx >= d.visible_adapter_guids.len() {
+        d.selected_adapter_idx = 0;
     }
+    let max_scroll = d.visible_adapter_guids.len().saturating_sub(5);
+    d.adapters_scroll = d.adapters_scroll.min(max_scroll);
+}
 
-    let _ = prev_guid;
+fn selected_adapter<'a>(d: &'a DashboardInternals) -> Option<&'a AdapterInfo> {
+    let guid = d.visible_adapter_guids.get(d.selected_adapter_idx)?;
+    d.cached_adapters.iter().find(|a| &a.id.guid == guid)
 }
 
 fn find_dns_cfg<'a>(
@@ -1836,7 +2061,7 @@ fn format_dns_mode_short(cfg: &AdapterDnsConfig) -> String {
 
 fn join_or_dash<T: ToString>(items: &[T]) -> String {
     if items.is_empty() {
-        "-".to_owned()
+        "—".to_owned()
     } else {
         items
             .iter()
@@ -1846,58 +2071,160 @@ fn join_or_dash<T: ToString>(items: &[T]) -> String {
     }
 }
 
-fn load_selected_profile_into_form(d: &mut DashboardInternals) {
-    let Some(idx) = get_listview_sel(d.lv_profiles) else {
-        return;
-    };
-    let Some((key, name, cfg)) = d.cached_profiles.get(idx).cloned() else {
-        return;
-    };
-    set_text(d.ed_prof_key, &key);
-    set_text(d.ed_prof_name, &name);
-    match cfg {
-        DnsConfig::Dhcp => {
-            set_combo_sel(d.cb_prof_mode, 1);
-            set_text(d.ed_prof_ipv4, "");
-            set_text(d.ed_prof_ipv6, "");
-            set_ip_fields_enabled(d, false);
-        }
-        DnsConfig::Static { ipv4, ipv6 } => {
-            set_combo_sel(d.cb_prof_mode, 0);
-            set_text(d.ed_prof_ipv4, &join_csv(&ipv4));
-            set_text(d.ed_prof_ipv6, &join_csv(&ipv6));
-            set_ip_fields_enabled(d, true);
-        }
-    }
-}
-
-fn fill_preset(d: &DashboardInternals, key: &str, name: &str, ipv4: &str, ipv6: &str) {
-    set_text(d.ed_prof_key, key);
-    set_text(d.ed_prof_name, name);
-    set_combo_sel(d.cb_prof_mode, 0);
-    set_text(d.ed_prof_ipv4, ipv4);
-    set_text(d.ed_prof_ipv6, ipv6);
-    set_ip_fields_enabled(d, true);
-    set_text(
-        d.lbl_prof_feedback,
-        &format!("Loaded `{name}` preset into form — click Save Profile to add it."),
-    );
-}
-
-fn set_ip_fields_enabled(d: &DashboardInternals, enabled: bool) {
-    // SAFETY: Standard Win32 enable/disable on child edit controls.
-    unsafe {
-        let _ = EnableWindow(d.ed_prof_ipv4, enabled);
-        let _ = EnableWindow(d.ed_prof_ipv6, enabled);
-    }
-}
-
 fn join_csv<T: ToString>(items: &[T]) -> String {
     items
         .iter()
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// Converts Unix seconds into a readable UTC timestamp (`Dec 24, 2026 • 10:15 UTC`).
+pub fn format_unix_utc(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let min = (rem % 3_600) / 60;
+
+    // Howard Hinnant civil_from_days algorithm (proleptic Gregorian calendar).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+
+    let months = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let mon_name = months
+        .get(usize::try_from(m.saturating_sub(1)).unwrap_or(0))
+        .copied()
+        .unwrap_or("Jan");
+    format!("{mon_name} {d}, {year} • {hour:02}:{min:02} UTC")
+}
+
+fn load_selected_profile_into_form(d: &mut DashboardInternals) {
+    let Some(idx) = d.selected_profile_idx else {
+        return;
+    };
+    let Some(prof) = d.cached_profiles.get(idx).cloned() else {
+        return;
+    };
+    set_text(d.ed_prof_key, &prof.key);
+    set_text(d.ed_prof_name, &prof.display_name);
+    match prof.config {
+        DnsConfig::Dhcp => {
+            set_combo_sel(d.cb_prof_mode, 1);
+            set_text(d.ed_prof_ipv4, "");
+            set_text(d.ed_prof_ipv6, "");
+            set_combo_sel(d.cb_prof_doh_mode, 0);
+            set_text(d.ed_prof_doh_template, "");
+            set_combo_sel(d.cb_prof_dot_mode, 0);
+            set_text(d.ed_prof_dot_host, "");
+            set_ip_fields_enabled(d, false);
+        }
+        DnsConfig::Static { ipv4, ipv6 } => {
+            set_combo_sel(d.cb_prof_mode, 0);
+            set_text(d.ed_prof_ipv4, &join_csv(&ipv4));
+            set_text(d.ed_prof_ipv6, &join_csv(&ipv6));
+            set_combo_sel(d.cb_prof_doh_mode, doh_mode_to_combo_index(prof.doh.mode));
+            set_text(
+                d.ed_prof_doh_template,
+                prof.doh.template.as_deref().unwrap_or(""),
+            );
+            set_combo_sel(d.cb_prof_dot_mode, dot_mode_to_combo_index(prof.dot.mode));
+            set_text(d.ed_prof_dot_host, prof.dot.host.as_deref().unwrap_or(""));
+            set_ip_fields_enabled(d, true);
+        }
+    }
+    d.prof_feedback = format!(
+        "Editing `{}` — click Save Profile to apply changes.",
+        prof.key
+    );
+    d.prof_feedback_is_error = false;
+}
+
+fn fill_preset(
+    d: &mut DashboardInternals,
+    key: &str,
+    name: &str,
+    ipv4: &str,
+    ipv6: &str,
+    doh_template: &str,
+    dot_host: &str,
+) {
+    set_text(d.ed_prof_key, key);
+    set_text(d.ed_prof_name, name);
+    set_combo_sel(d.cb_prof_mode, 0);
+    set_text(d.ed_prof_ipv4, ipv4);
+    set_text(d.ed_prof_ipv6, ipv6);
+    set_combo_sel(
+        d.cb_prof_doh_mode,
+        doh_mode_to_combo_index(DohMode::AutoFallback),
+    );
+    set_text(d.ed_prof_doh_template, doh_template);
+    set_combo_sel(d.cb_prof_dot_mode, dot_mode_to_combo_index(DotMode::Off));
+    set_text(d.ed_prof_dot_host, dot_host);
+    set_ip_fields_enabled(d, true);
+    d.prof_feedback = format!("Loaded `{name}` (DoH + DoT preset) — click Save Profile.");
+    d.prof_feedback_is_error = false;
+    // SAFETY: Triggers repaint for feedback text.
+    unsafe {
+        let _ = InvalidateRect(Some(d.hwnd), None, false);
+    }
+}
+
+const fn doh_mode_to_combo_index(mode: DohMode) -> usize {
+    match mode {
+        DohMode::Off => 0,
+        DohMode::Auto => 1,
+        DohMode::AutoFallback => 2,
+        DohMode::Strict => 3,
+    }
+}
+
+const fn combo_index_to_doh_mode(index: Option<usize>) -> DohMode {
+    match index {
+        Some(1) => DohMode::Auto,
+        Some(2) => DohMode::AutoFallback,
+        Some(3) => DohMode::Strict,
+        _ => DohMode::Off,
+    }
+}
+
+const fn dot_mode_to_combo_index(mode: DotMode) -> usize {
+    match mode {
+        DotMode::Off => 0,
+        DotMode::Auto => 1,
+        DotMode::AutoFallback => 2,
+        DotMode::Strict => 3,
+    }
+}
+
+const fn combo_index_to_dot_mode(index: Option<usize>) -> DotMode {
+    match index {
+        Some(1) => DotMode::Auto,
+        Some(2) => DotMode::AutoFallback,
+        Some(3) => DotMode::Strict,
+        _ => DotMode::Off,
+    }
+}
+
+fn set_ip_fields_enabled(d: &DashboardInternals, enabled: bool) {
+    // SAFETY: Standard Win32 enable/disable on child edit/combo controls.
+    unsafe {
+        let _ = EnableWindow(d.ed_prof_ipv4, enabled);
+        let _ = EnableWindow(d.ed_prof_ipv6, enabled);
+        let _ = EnableWindow(d.cb_prof_doh_mode, enabled);
+        let _ = EnableWindow(d.ed_prof_doh_template, enabled);
+        let _ = EnableWindow(d.cb_prof_dot_mode, enabled);
+        let _ = EnableWindow(d.ed_prof_dot_host, enabled);
+    }
 }
 
 fn emit(d: &DashboardInternals, cmd: GuiCommand) {
@@ -1913,6 +2240,10 @@ fn emit(d: &DashboardInternals, cmd: GuiCommand) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Window Procedure & Message Handlers
+// ---------------------------------------------------------------------------
+
 unsafe extern "system" fn dashboard_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -1920,32 +2251,72 @@ unsafe extern "system" fn dashboard_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_ERASEBKGND => LRESULT(1), // All painting is double-buffered in WM_PAINT.
         WM_PAINT => {
             DASHBOARD_CELL.with(|slot| {
                 if let Ok(guard) = slot.try_borrow()
                     && let Some(d) = guard.as_ref()
                 {
-                    paint_window(hwnd, d);
+                    paint_window_double_buffered(hwnd, d);
                 }
             });
             LRESULT(0)
         }
-        WM_CTLCOLORSTATIC => {
+        WM_DRAWITEM => {
+            let dis_ptr = lparam.0 as *const DRAWITEMSTRUCT;
+            if !dis_ptr.is_null() {
+                // SAFETY: `WM_DRAWITEM` guarantees `lparam` points to a valid `DRAWITEMSTRUCT`.
+                let dis = unsafe { &*dis_ptr };
+                DASHBOARD_CELL.with(|slot| {
+                    if let Ok(guard) = slot.try_borrow()
+                        && let Some(d) = guard.as_ref()
+                    {
+                        draw_owner_button(dis, d);
+                    }
+                });
+                return LRESULT(1);
+            }
+            LRESULT(0)
+        }
+        WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
             let mut brush_val = 0isize;
             DASHBOARD_CELL.with(|slot| {
                 if let Ok(guard) = slot.try_borrow()
                     && let Some(d) = guard.as_ref()
                 {
-                    // SAFETY: `wparam` carries the control's `HDC` during `WM_CTLCOLORSTATIC`.
+                    // SAFETY: `wparam` carries the control's `HDC`.
                     let hdc = HDC(wparam.0 as *mut std::ffi::c_void);
                     unsafe {
                         SetBkMode(hdc, TRANSPARENT);
                         SetTextColor(hdc, COLOR_TEXT_MAIN);
                     }
-                    brush_val = d.bg_brush.0 as isize;
+                    brush_val = d.white_brush.0 as isize;
                 }
             });
             LRESULT(brush_val)
+        }
+        WM_LBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            DASHBOARD_CELL.with(|slot| {
+                if let Ok(mut guard) = slot.try_borrow_mut()
+                    && let Some(d) = guard.as_mut()
+                {
+                    handle_table_click(d, x, y);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+            DASHBOARD_CELL.with(|slot| {
+                if let Ok(mut guard) = slot.try_borrow_mut()
+                    && let Some(d) = guard.as_mut()
+                {
+                    handle_mouse_wheel(d, delta);
+                }
+            });
+            LRESULT(0)
         }
         WM_COMMAND => {
             let id = wparam.0 & 0xFFFF;
@@ -1957,42 +2328,6 @@ unsafe extern "system" fn dashboard_wnd_proc(
                     handle_command(d, id, notify_code);
                 }
             });
-            LRESULT(0)
-        }
-        WM_NOTIFY => {
-            let hdr_ptr = lparam.0 as *const NMHDR;
-            if !hdr_ptr.is_null() {
-                // SAFETY: `WM_NOTIFY` guarantees `lparam` points to a valid `NMHDR`.
-                let hdr = unsafe { &*hdr_ptr };
-                if (hdr.idFrom == ID_TAB_MAIN && hdr.code == TCN_SELCHANGE)
-                    || (hdr.idFrom == ID_LV_PROFILES && hdr.code == LVN_ITEMCHANGED)
-                {
-                    DASHBOARD_CELL.with(|slot| {
-                        // Use `try_borrow_mut` because synchronous `SendMessageW` calls inside
-                        // `apply_state` can emit `WM_NOTIFY` re-entrantly on the same thread.
-                        if let Ok(mut guard) = slot.try_borrow_mut()
-                            && let Some(d) = guard.as_mut()
-                            && !d.populating
-                        {
-                            if hdr.idFrom == ID_TAB_MAIN && hdr.code == TCN_SELCHANGE {
-                                // SAFETY: Reads active tab index from `SysTabControl32`.
-                                let sel = unsafe {
-                                    SendMessageW(
-                                        d.tab_ctrl,
-                                        TCM_GETCURSEL,
-                                        Some(WPARAM(0)),
-                                        Some(LPARAM(0)),
-                                    )
-                                }
-                                .0 as usize;
-                                switch_tab(d, sel);
-                            } else if hdr.idFrom == ID_LV_PROFILES && hdr.code == LVN_ITEMCHANGED {
-                                load_selected_profile_into_form(d);
-                            }
-                        }
-                    });
-                }
-            }
             LRESULT(0)
         }
         WM_CLOSE => {
@@ -2008,26 +2343,117 @@ unsafe extern "system" fn dashboard_wnd_proc(
     }
 }
 
+fn handle_table_click(d: &mut DashboardInternals, x: i32, y: i32) {
+    let dpi = d.dpi;
+    match d.tab_index {
+        0 => {
+            let left = scale(24, dpi);
+            let right = scale(712, dpi);
+            let top = scale(340, dpi);
+            let row_h = scale(44, dpi);
+            let max_bottom = top + row_h * 5;
+            if x >= left && x <= right && y >= top && y < max_bottom {
+                let rel = ((y - top) / row_h) as usize;
+                let idx = d.adapters_scroll.saturating_add(rel);
+                if idx < d.visible_adapter_guids.len() {
+                    d.selected_adapter_idx = idx;
+                    // SAFETY: Schedules repaint for updated selection and KPI cards.
+                    unsafe {
+                        let _ = InvalidateRect(Some(d.hwnd), None, false);
+                    }
+                }
+            }
+        }
+        1 => {
+            let left = scale(24, dpi);
+            let right = scale(634, dpi);
+            let top = scale(236, dpi);
+            let row_h = scale(46, dpi);
+            let max_bottom = top + row_h * 8;
+            if x >= left && x <= right && y >= top && y < max_bottom {
+                let rel = ((y - top) / row_h) as usize;
+                let idx = d.profiles_scroll.saturating_add(rel);
+                if idx < d.cached_profiles.len() {
+                    d.selected_profile_idx = Some(idx);
+                    load_selected_profile_into_form(d);
+                    // SAFETY: Schedules repaint for updated selection highlight.
+                    unsafe {
+                        let _ = InvalidateRect(Some(d.hwnd), None, false);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn handle_mouse_wheel(d: &mut DashboardInternals, delta: i16) {
+    let step_down = delta < 0;
+    match d.tab_index {
+        0 => {
+            let max_scroll = d.visible_adapter_guids.len().saturating_sub(5);
+            if step_down {
+                d.adapters_scroll = (d.adapters_scroll + 1).min(max_scroll);
+            } else {
+                d.adapters_scroll = d.adapters_scroll.saturating_sub(1);
+            }
+            // SAFETY: Repaint scrolled adapter rows.
+            unsafe {
+                let _ = InvalidateRect(Some(d.hwnd), None, false);
+            }
+        }
+        1 => {
+            let max_scroll = d.cached_profiles.len().saturating_sub(8);
+            if step_down {
+                d.profiles_scroll = (d.profiles_scroll + 1).min(max_scroll);
+            } else {
+                d.profiles_scroll = d.profiles_scroll.saturating_sub(1);
+            }
+            // SAFETY: Repaint scrolled profile rows.
+            unsafe {
+                let _ = InvalidateRect(Some(d.hwnd), None, false);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn handle_command(d: &mut DashboardInternals, id: usize, notify_code: u32) {
     match id {
+        ID_TAB_ADAPTERS => switch_tab(d, 0),
+        ID_TAB_PROFILES => switch_tab(d, 1),
+        ID_TAB_ICS => switch_tab(d, 2),
+        ID_TAB_SETTINGS => switch_tab(d, 3),
+
         ID_BTN_HDR_REFRESH | ID_BTN_ADAPTER_REFRESH => emit(d, GuiCommand::Refresh),
         ID_BTN_HDR_FLUSH => emit(d, GuiCommand::FlushDns),
         ID_BTN_HDR_RESTORE | ID_BTN_SET_RESTORE => emit(d, GuiCommand::RestoreSnapshot),
+        ID_BTN_SET_RESTORE_INIT => emit(d, GuiCommand::RestoreInitialSnapshot),
+
         ID_CHK_LOOPBACK => {
-            d.populating = true;
-            populate_adapters_listview(d);
-            d.populating = false;
+            d.show_loopback = !d.show_loopback;
+            let prev = d.visible_adapter_guids.get(d.selected_adapter_idx).cloned();
+            rebuild_visible_adapters(d, prev.as_deref());
+            // SAFETY: Repaints checkbox and adapter rows.
+            unsafe {
+                let _ = InvalidateRect(Some(d.hwnd), None, false);
+            }
+        }
+        ID_CB_ADAPTER_PROFILE if notify_code == CBN_SELCHANGE => {
+            // SAFETY: Repaints profile preview card inside Tab 0.
+            unsafe {
+                let _ = InvalidateRect(Some(d.hwnd), None, false);
+            }
         }
         ID_BTN_ADAPTER_APPLY => {
-            let Some(sel) = get_listview_sel(d.lv_adapters) else {
-                set_text(d.status_label, "Select a network adapter first.");
-                return;
-            };
-            let Some(guid) = d.visible_adapter_guids.get(sel).cloned() else {
+            let Some(guid) = d.visible_adapter_guids.get(d.selected_adapter_idx).cloned() else {
+                d.footer_status = "Select a network adapter first.".to_owned();
+                invalidate_all(d.hwnd);
                 return;
             };
             let Some(prof_idx) = get_combo_sel(d.cb_adapter_profile) else {
-                set_text(d.status_label, "Select a DNS profile first.");
+                d.footer_status = "Select a DNS profile first.".to_owned();
+                invalidate_all(d.hwnd);
                 return;
             };
             let Some(profile) = d.profile_keys.get(prof_idx).cloned() else {
@@ -2036,15 +2462,14 @@ fn handle_command(d: &mut DashboardInternals, id: usize, notify_code: u32) {
             emit(d, GuiCommand::ApplyDns { guid, profile });
         }
         ID_BTN_ADAPTER_RESET => {
-            let Some(sel) = get_listview_sel(d.lv_adapters) else {
-                set_text(d.status_label, "Select a network adapter first.");
-                return;
-            };
-            let Some(guid) = d.visible_adapter_guids.get(sel).cloned() else {
+            let Some(guid) = d.visible_adapter_guids.get(d.selected_adapter_idx).cloned() else {
+                d.footer_status = "Select a network adapter first.".to_owned();
+                invalidate_all(d.hwnd);
                 return;
             };
             emit(d, GuiCommand::ResetAdapter { guid });
         }
+
         ID_CB_PROF_MODE if notify_code == CBN_SELCHANGE => {
             let is_static = get_combo_sel(d.cb_prof_mode).unwrap_or(0) == 0;
             set_ip_fields_enabled(d, is_static);
@@ -2055,6 +2480,8 @@ fn handle_command(d: &mut DashboardInternals, id: usize, notify_code: u32) {
             "AdGuard DNS (Ad-Blocker)",
             "94.140.14.14, 94.140.15.15",
             "2a10:50c0::ad1:ff, 2a10:50c0::ad2:ff",
+            "https://dns.adguard-dns.com/dns-query",
+            "dns.adguard-dns.com",
         ),
         ID_BTN_PRESET_ADGUARD_FAM => fill_preset(
             d,
@@ -2062,6 +2489,8 @@ fn handle_command(d: &mut DashboardInternals, id: usize, notify_code: u32) {
             "AdGuard Family Protection",
             "94.140.14.15, 94.140.15.16",
             "2a10:50c0::bad1:ff, 2a10:50c0::bad2:ff",
+            "https://family.adguard-dns.com/dns-query",
+            "family.adguard-dns.com",
         ),
         ID_BTN_PRESET_CLOUDFLARE => fill_preset(
             d,
@@ -2069,6 +2498,8 @@ fn handle_command(d: &mut DashboardInternals, id: usize, notify_code: u32) {
             "Cloudflare (1.1.1.1)",
             "1.1.1.1, 1.0.0.1",
             "2606:4700:4700::1111, 2606:4700:4700::1001",
+            "https://cloudflare-dns.com/dns-query",
+            "one.one.one.one",
         ),
         ID_BTN_PRESET_QUAD9 => fill_preset(
             d,
@@ -2076,6 +2507,8 @@ fn handle_command(d: &mut DashboardInternals, id: usize, notify_code: u32) {
             "Quad9 Filtered (9.9.9.9)",
             "9.9.9.9, 149.112.112.112",
             "2620:fe::fe, 2620:fe::9",
+            "https://dns.quad9.net/dns-query",
+            "dns.quad9.net",
         ),
         ID_BTN_PRESET_GOOGLE => fill_preset(
             d,
@@ -2083,18 +2516,25 @@ fn handle_command(d: &mut DashboardInternals, id: usize, notify_code: u32) {
             "Google Public DNS (8.8.8.8)",
             "8.8.8.8, 8.8.4.4",
             "2001:4860:4860::8888, 2001:4860:4860::8844",
+            "https://dns.google/dns-query",
+            "dns.google",
         ),
         ID_BTN_PROF_NEW => {
+            d.selected_profile_idx = None;
             set_text(d.ed_prof_key, "");
             set_text(d.ed_prof_name, "");
             set_combo_sel(d.cb_prof_mode, 0);
             set_text(d.ed_prof_ipv4, "");
             set_text(d.ed_prof_ipv6, "");
+            set_combo_sel(d.cb_prof_doh_mode, 0);
+            set_text(d.ed_prof_doh_template, "");
+            set_combo_sel(d.cb_prof_dot_mode, 0);
+            set_text(d.ed_prof_dot_host, "");
             set_ip_fields_enabled(d, true);
-            set_text(
-                d.lbl_prof_feedback,
-                "Enter a new profile key, name, and DNS servers.",
-            );
+            d.prof_feedback =
+                "Enter a profile key, servers, and optional DoH URL / DoT host.".to_owned();
+            d.prof_feedback_is_error = false;
+            invalidate_all(d.hwnd);
         }
         ID_BTN_PROF_SAVE => {
             let key = get_text(d.ed_prof_key);
@@ -2106,9 +2546,39 @@ fn handle_command(d: &mut DashboardInternals, id: usize, notify_code: u32) {
             };
             let ipv4 = get_text(d.ed_prof_ipv4);
             let ipv6 = get_text(d.ed_prof_ipv6);
-            // Validate quickly on UI before persisting via TrayRuntime.
-            if let Err(err) = validate_profile_inputs(&key, mode, &ipv4, &ipv6) {
-                set_text(d.lbl_prof_feedback, &err);
+            let doh_mode = if mode == "dhcp" {
+                DohMode::Off
+            } else {
+                combo_index_to_doh_mode(get_combo_sel(d.cb_prof_doh_mode))
+            };
+            let doh_template = if mode == "dhcp" {
+                String::new()
+            } else {
+                get_text(d.ed_prof_doh_template)
+            };
+            let dot_mode = if mode == "dhcp" {
+                DotMode::Off
+            } else {
+                combo_index_to_dot_mode(get_combo_sel(d.cb_prof_dot_mode))
+            };
+            let dot_host = if mode == "dhcp" {
+                String::new()
+            } else {
+                get_text(d.ed_prof_dot_host)
+            };
+            if let Err(err) = validate_profile_inputs(
+                &key,
+                mode,
+                &ipv4,
+                &ipv6,
+                doh_mode,
+                &doh_template,
+                dot_mode,
+                &dot_host,
+            ) {
+                d.prof_feedback = err;
+                d.prof_feedback_is_error = true;
+                invalidate_all(d.hwnd);
                 return;
             }
             emit(
@@ -2119,16 +2589,43 @@ fn handle_command(d: &mut DashboardInternals, id: usize, notify_code: u32) {
                     mode: mode.to_owned(),
                     ipv4,
                     ipv6,
+                    doh_mode,
+                    doh_template,
+                    dot_mode,
+                    dot_host,
                 },
             );
         }
-        ID_BTN_PROF_DELETE => {
-            let key = get_listview_sel(d.lv_profiles)
-                .and_then(|idx| d.profile_list_keys.get(idx))
-                .cloned()
+        ID_BTN_PROF_TEST => {
+            let key = d
+                .selected_profile_idx
+                .and_then(|i| d.cached_profiles.get(i))
+                .map(|p| p.key.clone())
                 .unwrap_or_else(|| get_text(d.ed_prof_key));
             if key.trim().is_empty() {
-                set_text(d.lbl_prof_feedback, "Select a DNS profile to delete.");
+                d.prof_feedback = "Select a DNS profile to test latency.".to_owned();
+                d.prof_feedback_is_error = true;
+                invalidate_all(d.hwnd);
+                return;
+            }
+            emit(
+                d,
+                GuiCommand::TestProfileLatency {
+                    key: key.trim().to_ascii_lowercase(),
+                },
+            );
+        }
+        ID_BTN_PROF_TEST_ALL => emit(d, GuiCommand::TestAllLatencies),
+        ID_BTN_PROF_DELETE => {
+            let key = d
+                .selected_profile_idx
+                .and_then(|i| d.cached_profiles.get(i))
+                .map(|p| p.key.clone())
+                .unwrap_or_else(|| get_text(d.ed_prof_key));
+            if key.trim().is_empty() {
+                d.prof_feedback = "Select a DNS profile to delete.".to_owned();
+                d.prof_feedback_is_error = true;
+                invalidate_all(d.hwnd);
                 return;
             }
             if confirm_box(
@@ -2140,13 +2637,13 @@ fn handle_command(d: &mut DashboardInternals, id: usize, notify_code: u32) {
             }
         }
         ID_BTN_PROF_APPLY => {
-            let profile = get_listview_sel(d.lv_profiles)
-                .and_then(|idx| d.profile_list_keys.get(idx))
-                .cloned()
+            let profile = d
+                .selected_profile_idx
+                .and_then(|i| d.cached_profiles.get(i))
+                .map(|p| p.key.clone())
                 .unwrap_or_else(|| get_text(d.ed_prof_key));
-            let guid = get_listview_sel(d.lv_adapters)
-                .and_then(|idx| d.visible_adapter_guids.get(idx))
-                .cloned()
+            let guid = selected_adapter(d)
+                .map(|a| a.id.guid.clone())
                 .or_else(|| select_primary_adapter(&d.cached_adapters).map(|a| a.id.guid.clone()));
             match guid {
                 Some(g) if !profile.trim().is_empty() => {
@@ -2159,13 +2656,13 @@ fn handle_command(d: &mut DashboardInternals, id: usize, notify_code: u32) {
                     );
                 }
                 _ => {
-                    set_text(
-                        d.lbl_prof_feedback,
-                        "Select a profile (and adapter) before applying.",
-                    );
+                    d.prof_feedback = "Select a profile (and adapter) before applying.".to_owned();
+                    d.prof_feedback_is_error = true;
+                    invalidate_all(d.hwnd);
                 }
             }
         }
+
         ID_BTN_ICS_ENABLE => {
             let pub_guid = get_combo_sel(d.cb_ics_public)
                 .and_then(|i| d.ics_adapter_guids.get(i))
@@ -2182,26 +2679,48 @@ fn handle_command(d: &mut DashboardInternals, id: usize, notify_code: u32) {
                     },
                 ),
                 (Some(_), Some(_)) => {
-                    set_text(
-                        d.status_label,
-                        "Public and private ICS adapters must be different.",
-                    );
+                    d.footer_status =
+                        "Public and private ICS adapters must be different.".to_owned();
+                    invalidate_all(d.hwnd);
                 }
-                _ => set_text(
-                    d.status_label,
-                    "At least two adapters are required for ICS.",
-                ),
+                _ => {
+                    d.footer_status = "At least two adapters are required for ICS.".to_owned();
+                    invalidate_all(d.hwnd);
+                }
             }
         }
         ID_BTN_ICS_DISABLE => emit(d, GuiCommand::DisableIcs),
+
         ID_BTN_SET_OPEN_CFG => emit(d, GuiCommand::OpenConfig),
         ID_BTN_SET_OPEN_LOGS => emit(d, GuiCommand::OpenLogs),
         ID_BTN_SET_SHORTCUT => emit(d, GuiCommand::CreateDesktopShortcut),
+        ID_BTN_SET_CHECK_UPDATE => emit(d, GuiCommand::CheckForUpdates),
+        ID_BTN_HDR_UPDATE | ID_BTN_SET_INSTALL_UPDATE => {
+            if let UpdateUiState::Available(release) = d.update_state.clone() {
+                emit(d, GuiCommand::InstallUpdate { release });
+            }
+        }
+        ID_CHK_NOTIFY_DROP => {
+            d.notify_drop = !d.notify_drop;
+            invalidate_all(d.hwnd);
+        }
+        ID_CHK_NOTIFY_UP => {
+            d.notify_up = !d.notify_up;
+            invalidate_all(d.hwnd);
+        }
+        ID_CHK_CONFIRM_UPLINK => {
+            d.confirm_uplink = !d.confirm_uplink;
+            invalidate_all(d.hwnd);
+        }
         ID_BTN_SET_SAVE => {
             let revert_secs = get_text(d.ed_revert_secs)
                 .trim()
                 .parse::<u64>()
                 .unwrap_or(15);
+            let restart_wait_ms = get_text(d.ed_restart_wait_ms)
+                .trim()
+                .parse::<u64>()
+                .unwrap_or(800);
             let debounce_ms = get_text(d.ed_debounce_ms)
                 .trim()
                 .parse::<u64>()
@@ -2209,10 +2728,11 @@ fn handle_command(d: &mut DashboardInternals, id: usize, notify_code: u32) {
             emit(
                 d,
                 GuiCommand::SaveSettings {
-                    notify_drop: get_checkbox(d.chk_notify_drop),
-                    notify_up: get_checkbox(d.chk_notify_up),
-                    confirm_uplink: get_checkbox(d.chk_confirm_uplink),
+                    notify_drop: d.notify_drop,
+                    notify_up: d.notify_up,
+                    confirm_uplink: d.confirm_uplink,
                     revert_secs,
+                    restart_wait_ms,
                     debounce_ms,
                 },
             );
@@ -2221,12 +2741,2760 @@ fn handle_command(d: &mut DashboardInternals, id: usize, notify_code: u32) {
     }
 }
 
+fn invalidate_all(hwnd: HWND) {
+    // SAFETY: Triggers full double-buffered repaint without erasing background.
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Owner-Drawn Modern Controls (`WM_DRAWITEM`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum BtnStyle {
+    HeaderDark,
+    HeaderTeal,
+    Tab { active: bool },
+    PrimaryTeal,
+    Secondary,
+    Destructive,
+    PresetChip,
+    UtilityRow,
+    Checkbox { checked: bool },
+    Toggle { checked: bool },
+}
+
+fn draw_owner_button(dis: &DRAWITEMSTRUCT, d: &DashboardInternals) {
+    let id = dis.CtlID as usize;
+    let is_pressed = dis.itemState.0 & ODS_SELECTED.0 != 0;
+    let is_disabled = dis.itemState.0 & ODS_DISABLED.0 != 0;
+    let is_focused = dis.itemState.0 & ODS_FOCUS.0 != 0;
+    let style = match id {
+        ID_BTN_HDR_REFRESH | ID_BTN_HDR_FLUSH => BtnStyle::HeaderDark,
+        ID_BTN_HDR_RESTORE | ID_BTN_HDR_UPDATE => BtnStyle::HeaderTeal,
+        ID_TAB_ADAPTERS => BtnStyle::Tab {
+            active: d.tab_index == 0,
+        },
+        ID_TAB_PROFILES => BtnStyle::Tab {
+            active: d.tab_index == 1,
+        },
+        ID_TAB_ICS => BtnStyle::Tab {
+            active: d.tab_index == 2,
+        },
+        ID_TAB_SETTINGS => BtnStyle::Tab {
+            active: d.tab_index == 3,
+        },
+        ID_BTN_ADAPTER_APPLY
+        | ID_BTN_PROF_SAVE
+        | ID_BTN_ICS_ENABLE
+        | ID_BTN_SET_RESTORE
+        | ID_BTN_SET_INSTALL_UPDATE
+        | ID_BTN_SET_SAVE => BtnStyle::PrimaryTeal,
+        ID_BTN_PROF_DELETE => BtnStyle::Destructive,
+        ID_BTN_PRESET_ADGUARD
+        | ID_BTN_PRESET_ADGUARD_FAM
+        | ID_BTN_PRESET_CLOUDFLARE
+        | ID_BTN_PRESET_QUAD9
+        | ID_BTN_PRESET_GOOGLE => BtnStyle::PresetChip,
+        ID_BTN_SET_OPEN_CFG | ID_BTN_SET_OPEN_LOGS | ID_BTN_SET_SHORTCUT => BtnStyle::UtilityRow,
+        ID_CHK_LOOPBACK => BtnStyle::Checkbox {
+            checked: d.show_loopback,
+        },
+        ID_CHK_NOTIFY_DROP => BtnStyle::Toggle {
+            checked: d.notify_drop,
+        },
+        ID_CHK_NOTIFY_UP => BtnStyle::Toggle {
+            checked: d.notify_up,
+        },
+        ID_CHK_CONFIRM_UPLINK => BtnStyle::Toggle {
+            checked: d.confirm_uplink,
+        },
+        _ => BtnStyle::Secondary,
+    };
+
+    let hdc = dis.hDC;
+    let rc = dis.rcItem;
+    let dpi = d.dpi;
+    let label = get_text(dis.hwndItem);
+
+    // Paint clean parent background underneath rounded corners so no dark edges bleed through.
+    let parent_bg = match style {
+        BtnStyle::HeaderDark | BtnStyle::HeaderTeal => COLOR_CMD_BAR_END,
+        BtnStyle::Tab { .. } => COLOR_CARD_BG,
+        BtnStyle::Toggle { .. } => COLOR_INSET_BG,
+        BtnStyle::PrimaryTeal
+        | BtnStyle::Secondary
+        | BtnStyle::Destructive
+        | BtnStyle::PresetChip
+        | BtnStyle::UtilityRow
+        | BtnStyle::Checkbox { .. } => COLOR_CARD_BG,
+    };
+    if id == ID_BTN_PROF_TEST_ALL {
+        fill_rect_color(hdc, &rc, COLOR_INSET_BG);
+    } else if matches!(style, BtnStyle::HeaderDark | BtnStyle::HeaderTeal) {
+        paint_header_gradient_slice(hdc, &rc, d.hwnd, dpi);
+    } else {
+        fill_rect_color(hdc, &rc, parent_bg);
+    }
+
+    match style {
+        BtnStyle::Toggle { checked } => {
+            let track_color = if checked {
+                COLOR_PRIMARY
+            } else {
+                COLOR_BORDER_STRONG
+            };
+            let h = rc.bottom - rc.top;
+            draw_round_rect(hdc, &rc, h, track_color, track_color, 1);
+            let knob_pad = scale(3, dpi);
+            let knob_d = (h - knob_pad * 2).max(12);
+            let knob_left = if checked {
+                rc.right - knob_pad - knob_d
+            } else {
+                rc.left + knob_pad
+            };
+            let knob_rc = RECT {
+                left: knob_left,
+                top: rc.top + knob_pad,
+                right: knob_left + knob_d,
+                bottom: rc.top + knob_pad + knob_d,
+            };
+            draw_circle(hdc, &knob_rc, COLOR_CARD_BG, COLOR_BORDER);
+            return;
+        }
+        BtnStyle::Checkbox { checked } => {
+            let box_sz = scale(16, dpi);
+            let cy = (rc.top + rc.bottom) / 2;
+            let box_rc = RECT {
+                left: rc.left + scale(2, dpi),
+                top: cy - box_sz / 2,
+                right: rc.left + scale(2, dpi) + box_sz,
+                bottom: cy + box_sz / 2,
+            };
+            let (fill, border) = if checked {
+                (COLOR_PRIMARY, COLOR_PRIMARY)
+            } else {
+                (COLOR_CARD_BG, COLOR_TEXT_OUTLINE)
+            };
+            draw_round_rect(hdc, &box_rc, scale(4, dpi), fill, border, 1);
+            if checked {
+                draw_check_glyph(hdc, &box_rc, COLOR_CARD_BG, dpi);
+            }
+            let mut text_rc = RECT {
+                left: box_rc.right + scale(7, dpi),
+                top: rc.top,
+                right: rc.right,
+                bottom: rc.bottom,
+            };
+            draw_text_styled(
+                hdc,
+                &label,
+                &mut text_rc,
+                d.fonts.small,
+                COLOR_TEXT_MUTED,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            return;
+        }
+        _ => {}
+    }
+
+    let (fill, border, text_color, radius, font, align) = match style {
+        BtnStyle::HeaderDark => (
+            if is_pressed {
+                rgb(51, 65, 85)
+            } else {
+                rgb(30, 41, 59)
+            },
+            rgb(71, 85, 105),
+            COLOR_CMD_TEXT,
+            scale(8, dpi),
+            d.fonts.body_semi,
+            DT_CENTER,
+        ),
+        BtnStyle::HeaderTeal => (
+            if is_pressed {
+                COLOR_PRIMARY
+            } else {
+                COLOR_PRIMARY_HOVER
+            },
+            if is_pressed {
+                COLOR_PRIMARY
+            } else {
+                COLOR_PRIMARY_HOVER
+            },
+            COLOR_CARD_BG,
+            scale(8, dpi),
+            d.fonts.body_semi,
+            DT_CENTER,
+        ),
+        BtnStyle::Tab { active } => (
+            if active {
+                COLOR_PRIMARY_SOFT
+            } else if is_pressed {
+                COLOR_INSET_BG
+            } else {
+                COLOR_CARD_BG
+            },
+            if active {
+                COLOR_PRIMARY_SOFT
+            } else {
+                COLOR_CARD_BG
+            },
+            if active {
+                COLOR_PRIMARY
+            } else {
+                COLOR_TEXT_MUTED
+            },
+            scale(8, dpi),
+            d.fonts.body_semi,
+            DT_CENTER,
+        ),
+        BtnStyle::PrimaryTeal => {
+            if is_disabled {
+                (
+                    COLOR_NEUTRAL_BG,
+                    COLOR_BORDER,
+                    COLOR_TEXT_OUTLINE,
+                    scale(8, dpi),
+                    d.fonts.body_semi,
+                    DT_CENTER,
+                )
+            } else {
+                (
+                    if is_pressed {
+                        COLOR_PRIMARY_HOVER
+                    } else {
+                        COLOR_PRIMARY
+                    },
+                    if is_pressed {
+                        COLOR_PRIMARY_HOVER
+                    } else {
+                        COLOR_PRIMARY
+                    },
+                    COLOR_CARD_BG,
+                    scale(8, dpi),
+                    d.fonts.body_semi,
+                    DT_CENTER,
+                )
+            }
+        }
+        BtnStyle::Secondary => {
+            if is_disabled {
+                (
+                    COLOR_INSET_BG,
+                    COLOR_BORDER,
+                    rgb(148, 163, 184),
+                    scale(8, dpi),
+                    d.fonts.body_semi,
+                    DT_CENTER,
+                )
+            } else {
+                (
+                    if is_pressed {
+                        COLOR_NEUTRAL_BG
+                    } else {
+                        COLOR_CARD_BG
+                    },
+                    if is_focused {
+                        COLOR_PRIMARY
+                    } else {
+                        COLOR_BORDER_STRONG
+                    },
+                    COLOR_TEXT_MAIN,
+                    scale(8, dpi),
+                    d.fonts.body_semi,
+                    DT_CENTER,
+                )
+            }
+        }
+        BtnStyle::Destructive => (
+            if is_pressed {
+                COLOR_ERROR
+            } else {
+                COLOR_ERROR_BG
+            },
+            COLOR_ERROR,
+            if is_pressed {
+                COLOR_CARD_BG
+            } else {
+                COLOR_ERROR_TEXT
+            },
+            scale(8, dpi),
+            d.fonts.body_semi,
+            DT_CENTER,
+        ),
+        BtnStyle::PresetChip => (
+            if is_pressed {
+                COLOR_PRIMARY_SOFT
+            } else {
+                COLOR_INSET_BG
+            },
+            if is_pressed {
+                COLOR_PRIMARY
+            } else {
+                COLOR_BORDER_STRONG
+            },
+            COLOR_TEXT_MAIN,
+            rc.bottom - rc.top,
+            d.fonts.small,
+            DT_CENTER,
+        ),
+        BtnStyle::UtilityRow => (
+            if is_pressed {
+                COLOR_NEUTRAL_BG
+            } else {
+                COLOR_INSET_BG
+            },
+            if is_focused {
+                COLOR_PRIMARY
+            } else {
+                COLOR_BORDER
+            },
+            COLOR_TEXT_MAIN,
+            scale(8, dpi),
+            d.fonts.body_semi,
+            DT_LEFT,
+        ),
+        BtnStyle::Checkbox { .. } | BtnStyle::Toggle { .. } => return,
+    };
+
+    draw_round_rect(hdc, &rc, radius, fill, border, 1);
+
+    if matches!(style, BtnStyle::Tab { active: true }) {
+        let accent = RECT {
+            left: rc.left + scale(12, dpi),
+            top: rc.bottom - scale(3, dpi),
+            right: rc.right - scale(12, dpi),
+            bottom: rc.bottom,
+        };
+        fill_rect_color(hdc, &accent, COLOR_PRIMARY);
+    }
+
+    if matches!(style, BtnStyle::UtilityRow) {
+        let mut text_rc = RECT {
+            left: rc.left + scale(16, dpi),
+            top: rc.top,
+            right: rc.right - scale(36, dpi),
+            bottom: rc.bottom,
+        };
+        draw_text_styled(
+            hdc,
+            &label,
+            &mut text_rc,
+            font,
+            text_color,
+            align | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        let mut arrow_rc = RECT {
+            left: rc.right - scale(30, dpi),
+            top: rc.top,
+            right: rc.right - scale(12, dpi),
+            bottom: rc.bottom,
+        };
+        draw_text_styled(
+            hdc,
+            "›",
+            &mut arrow_rc,
+            d.fonts.title,
+            COLOR_TEXT_OUTLINE,
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+    } else {
+        let mut text_rc = rc;
+        draw_text_styled(
+            hdc,
+            &label,
+            &mut text_rc,
+            font,
+            text_color,
+            align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+    }
+}
+
+fn paint_header_gradient_slice(hdc: HDC, rc: &RECT, parent: HWND, dpi: u32) {
+    let mut client = RECT::default();
+    // SAFETY: Queries parent width for consistent gradient interpolation across header buttons.
+    let _ = unsafe { GetClientRect(parent, &mut client) };
+    let w = client.right.max(1);
+    let steps = 4;
+    let slice_w = ((rc.right - rc.left) / steps).max(1);
+    for i in 0..steps {
+        let l = rc.left + i * slice_w;
+        let r = if i == steps - 1 {
+            rc.right
+        } else {
+            (l + slice_w).min(rc.right)
+        };
+        let t = (l as f32 / w as f32).clamp(0.0, 1.0);
+        let col = lerp_color(COLOR_CMD_BAR, COLOR_CMD_BAR_END, t);
+        let seg = RECT {
+            left: l,
+            top: rc.top,
+            right: r,
+            bottom: rc.bottom,
+        };
+        fill_rect_color(hdc, &seg, col);
+    }
+    let _ = dpi;
+}
+
+// ---------------------------------------------------------------------------
+// Double-Buffered Main Canvas Painting
+// ---------------------------------------------------------------------------
+
+fn paint_window_double_buffered(hwnd: HWND, d: &DashboardInternals) {
+    let mut ps = PAINTSTRUCT::default();
+    // SAFETY: Paired with `EndPaint` at end of function.
+    let screen_dc = unsafe { BeginPaint(hwnd, &mut ps) };
+    let mut client = RECT::default();
+    // SAFETY: Reads client bounds.
+    let _ = unsafe { GetClientRect(hwnd, &mut client) };
+    let w = (client.right - client.left).max(1);
+    let h = (client.bottom - client.top).max(1);
+
+    // SAFETY: Creates offscreen DC & bitmap for flicker-free painting.
+    let mem_dc = unsafe { CreateCompatibleDC(Some(screen_dc)) };
+    let mem_bmp = unsafe { CreateCompatibleBitmap(screen_dc, w, h) };
+    let old_bmp = unsafe { SelectObject(mem_dc, HGDIOBJ(mem_bmp.0)) };
+
+    paint_chrome(mem_dc, d, w, h);
+    match d.tab_index {
+        0 => paint_tab_adapters(mem_dc, d),
+        1 => paint_tab_profiles(mem_dc, d),
+        2 => paint_tab_ics(mem_dc, d),
+        _ => paint_tab_settings(mem_dc, d),
+    }
+
+    // SAFETY: Copies finished frame to screen and releases temporary GDI objects.
+    unsafe {
+        let _ = BitBlt(screen_dc, 0, 0, w, h, Some(mem_dc), 0, 0, SRCCOPY);
+        SelectObject(mem_dc, old_bmp);
+        let _ = DeleteObject(HGDIOBJ(mem_bmp.0));
+        let _ = DeleteDC(mem_dc);
+        let _ = EndPaint(hwnd, &ps);
+    }
+}
+
+fn paint_chrome(hdc: HDC, d: &DashboardInternals, w: i32, h: i32) {
+    let dpi = d.dpi;
+    let header_h = scale(76, dpi);
+    let nav_bottom = scale(126, dpi);
+    let footer_top = scale(668, dpi);
+
+    // Main slate background
+    let full = RECT {
+        left: 0,
+        top: 0,
+        right: w,
+        bottom: h,
+    };
+    fill_rect_color(hdc, &full, COLOR_PAGE_BG);
+
+    // Smooth horizontal command header gradient (#0B1120 -> #1E293B)
+    let bands = 48;
+    for i in 0..bands {
+        let l = i * w / bands;
+        let r = (i + 1) * w / bands;
+        let t = i as f32 / (bands - 1) as f32;
+        let band_rc = RECT {
+            left: l,
+            top: 0,
+            right: r,
+            bottom: header_h,
+        };
+        fill_rect_color(
+            hdc,
+            &band_rc,
+            lerp_color(COLOR_CMD_BAR, COLOR_CMD_BAR_END, t),
+        );
+    }
+    fill_rect_color(
+        hdc,
+        &RECT {
+            left: 0,
+            top: header_h - 1,
+            right: w,
+            bottom: header_h,
+        },
+        COLOR_CMD_BORDER,
+    );
+
+    // Teal brand mark (rounded square + minimal hub nodes glyph)
+    let logo_rc = RECT {
+        left: scale(24, dpi),
+        top: scale(18, dpi),
+        right: scale(64, dpi),
+        bottom: scale(58, dpi),
+    };
+    draw_round_rect(
+        hdc,
+        &logo_rc,
+        scale(10, dpi),
+        COLOR_PRIMARY_HOVER,
+        COLOR_PRIMARY_HOVER,
+        1,
+    );
+    let cx = (logo_rc.left + logo_rc.right) / 2;
+    let cy = (logo_rc.top + logo_rc.bottom) / 2;
+    let arm = scale(9, dpi);
+    draw_line(hdc, cx - arm, cy, cx + arm, cy, COLOR_CARD_BG, 2);
+    draw_line(hdc, cx, cy - arm, cx, cy + arm, COLOR_CARD_BG, 2);
+    let node_r = scale(4, dpi);
+    for (nx, ny) in [
+        (cx, cy),
+        (cx - arm, cy),
+        (cx + arm, cy),
+        (cx, cy - arm),
+        (cx, cy + arm),
+    ] {
+        let nr = RECT {
+            left: nx - node_r,
+            top: ny - node_r,
+            right: nx + node_r,
+            bottom: ny + node_r,
+        };
+        draw_circle(hdc, &nr, COLOR_CARD_BG, COLOR_PRIMARY_HOVER);
+    }
+
+    // Header headline
+    let mut title_rc = RECT {
+        left: scale(76, dpi),
+        top: scale(13, dpi),
+        right: scale(206, dpi),
+        bottom: scale(40, dpi),
+    };
+    draw_text_styled(
+        hdc,
+        "NetToggle RS",
+        &mut title_rc,
+        d.fonts.headline,
+        COLOR_CMD_TEXT,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
+
+    // Privilege badge pill
+    let (badge_label, badge_w) = if d.elevated {
+        ("Administrator", 104)
+    } else {
+        ("Standard User • Auto UAC", 172)
+    };
+    let badge_rc = RECT {
+        left: scale(208, dpi),
+        top: scale(16, dpi),
+        right: scale(208 + badge_w, dpi),
+        bottom: scale(38, dpi),
+    };
+    draw_round_rect(
+        hdc,
+        &badge_rc,
+        scale(22, dpi),
+        rgb(30, 41, 59),
+        rgb(71, 85, 105),
+        1,
+    );
+    let mut badge_txt = badge_rc;
+    draw_text_styled(
+        hdc,
+        badge_label,
+        &mut badge_txt,
+        d.fonts.small_bold,
+        COLOR_CMD_TEXT,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
+
+    // Status dot + mono telemetry line
+    let dot_rc = RECT {
+        left: scale(78, dpi),
+        top: scale(47, dpi),
+        right: scale(86, dpi),
+        bottom: scale(55, dpi),
+    };
+    draw_circle(hdc, &dot_rc, d.banner_color, d.banner_color);
+
+    let sub_right = if matches!(d.update_state, UpdateUiState::Available(_)) {
+        572
+    } else {
+        708
+    };
+    let mut sub_rc = RECT {
+        left: scale(94, dpi),
+        top: scale(41, dpi),
+        right: scale(sub_right, dpi),
+        bottom: scale(62, dpi),
+    };
+    draw_text_styled(
+        hdc,
+        &d.banner_subtitle,
+        &mut sub_rc,
+        d.fonts.mono,
+        COLOR_CMD_MUTED,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+    );
+
+    // White navigation tab bar
+    fill_rect_color(
+        hdc,
+        &RECT {
+            left: 0,
+            top: header_h,
+            right: w,
+            bottom: nav_bottom,
+        },
+        COLOR_CARD_BG,
+    );
+    fill_rect_color(
+        hdc,
+        &RECT {
+            left: 0,
+            top: nav_bottom - 1,
+            right: w,
+            bottom: nav_bottom,
+        },
+        COLOR_BORDER,
+    );
+
+    // White bottom status bar
+    fill_rect_color(
+        hdc,
+        &RECT {
+            left: 0,
+            top: footer_top,
+            right: w,
+            bottom: h,
+        },
+        COLOR_CARD_BG,
+    );
+    fill_rect_color(
+        hdc,
+        &RECT {
+            left: 0,
+            top: footer_top,
+            right: w,
+            bottom: footer_top + 1,
+        },
+        COLOR_BORDER,
+    );
+    let mut foot_l = RECT {
+        left: scale(24, dpi),
+        top: footer_top + 1,
+        right: scale(760, dpi),
+        bottom: h,
+    };
+    draw_text_styled(
+        hdc,
+        &d.footer_status,
+        &mut foot_l,
+        d.fonts.small,
+        COLOR_TEXT_MUTED,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+    );
+    let mut foot_r = RECT {
+        left: scale(760, dpi),
+        top: footer_top + 1,
+        right: w - scale(24, dpi),
+        bottom: h,
+    };
+    draw_text_styled(
+        hdc,
+        "NetToggle RS v0.2.0 — Network, DNS & ICS Manager",
+        &mut foot_r,
+        d.fonts.small,
+        COLOR_TEXT_OUTLINE,
+        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Tab 0: Network Adapters
+// ---------------------------------------------------------------------------
+
+fn paint_tab_adapters(hdc: HDC, d: &DashboardInternals) {
+    let dpi = d.dpi;
+    let sel = selected_adapter(d);
+    let dns_cfg = sel.and_then(|a| find_dns_cfg(&d.cached_dns, &a.id.guid));
+
+    // Top 3 KPI telemetry cards
+    for (i, x) in [24, 381, 738].iter().enumerate() {
+        let rc = scaled_rect(*x, 144, 341, 90, dpi);
+        draw_card(hdc, &rc, dpi);
+        let pad_l = rc.left + scale(18, dpi);
+        let pad_r = rc.right - scale(18, dpi);
+        let inner_w = pad_r - pad_l;
+
+        match i {
+            0 => {
+                draw_label_caps(
+                    hdc,
+                    "SELECTED ADAPTER",
+                    pad_l,
+                    rc.top + scale(14, dpi),
+                    pad_r,
+                    d,
+                );
+                let name = sel
+                    .map(|a| a.friendly_name.as_str())
+                    .unwrap_or("No adapter");
+                draw_text_line(
+                    hdc,
+                    name,
+                    pad_l,
+                    rc.top + scale(32, dpi),
+                    inner_w - scale(72, dpi),
+                    scale(24, dpi),
+                    d.fonts.headline,
+                    COLOR_TEXT_MAIN,
+                );
+                let meta = sel
+                    .map(|a| {
+                        let spd = format_link_speed(a.link_speed_bps());
+                        if a.has_default_route {
+                            format!("{spd} • Primary Uplink")
+                        } else {
+                            spd
+                        }
+                    })
+                    .unwrap_or_else(|| "—".to_owned());
+                draw_text_line(
+                    hdc,
+                    &meta,
+                    pad_l,
+                    rc.top + scale(60, dpi),
+                    inner_w,
+                    scale(18, dpi),
+                    d.fonts.mono,
+                    COLOR_TEXT_MUTED,
+                );
+                let is_up = sel.is_some_and(|a| a.status.is_up());
+                let badge_text = sel
+                    .map(|a| a.status.to_string())
+                    .unwrap_or_else(|| "None".to_owned());
+                let (bg, fg, dot) = if is_up {
+                    (COLOR_SUCCESS_BG, COLOR_SUCCESS_TEXT, Some(COLOR_SUCCESS))
+                } else {
+                    (COLOR_ERROR_BG, COLOR_ERROR_TEXT, Some(COLOR_ERROR))
+                };
+                draw_pill(
+                    hdc,
+                    pad_r - scale(66, dpi),
+                    rc.top + scale(16, dpi),
+                    scale(66, dpi),
+                    scale(22, dpi),
+                    &badge_text,
+                    bg,
+                    fg,
+                    dot,
+                    d,
+                );
+            }
+            1 => {
+                draw_label_caps(hdc, "ACTIVE DNS", pad_l, rc.top + scale(14, dpi), pad_r, d);
+                let active_dns = sel
+                    .map(|a| {
+                        let v4: Vec<_> = a.dns_servers.iter().filter(|ip| ip.is_ipv4()).collect();
+                        if !v4.is_empty() {
+                            v4.iter()
+                                .map(ToString::to_string)
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        } else {
+                            join_or_dash(&a.dns_servers)
+                        }
+                    })
+                    .unwrap_or_else(|| "—".to_owned());
+                draw_text_line(
+                    hdc,
+                    &active_dns,
+                    pad_l,
+                    rc.top + scale(36, dpi),
+                    inner_w - scale(68, dpi),
+                    scale(20, dpi),
+                    d.fonts.mono_bold,
+                    COLOR_TEXT_MAIN,
+                );
+                let mode = dns_cfg
+                    .map(format_dns_mode_short)
+                    .unwrap_or_else(|| "—".to_owned());
+                let desc = if mode.starts_with("DHCP") {
+                    "Assigned automatically by router"
+                } else {
+                    "Custom static DNS configured"
+                };
+                draw_text_line(
+                    hdc,
+                    desc,
+                    pad_l,
+                    rc.top + scale(60, dpi),
+                    inner_w,
+                    scale(18, dpi),
+                    d.fonts.small,
+                    COLOR_TEXT_MUTED,
+                );
+                let (bg, fg) = if mode.starts_with("Static") {
+                    (COLOR_PRIMARY_BADGE_BG, COLOR_PRIMARY)
+                } else {
+                    (COLOR_NEUTRAL_BG, COLOR_TEXT_MUTED)
+                };
+                draw_pill(
+                    hdc,
+                    pad_r - scale(62, dpi),
+                    rc.top + scale(16, dpi),
+                    scale(62, dpi),
+                    scale(22, dpi),
+                    &mode,
+                    bg,
+                    fg,
+                    None,
+                    d,
+                );
+            }
+            _ => {
+                draw_label_caps(
+                    hdc,
+                    "IPV4 & GATEWAY",
+                    pad_l,
+                    rc.top + scale(14, dpi),
+                    pad_r,
+                    d,
+                );
+                let ipv4 = sel
+                    .and_then(|a| a.ipv4_addresses.first())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| "—".to_owned());
+                draw_text_line(
+                    hdc,
+                    &ipv4,
+                    pad_l,
+                    rc.top + scale(36, dpi),
+                    inner_w,
+                    scale(20, dpi),
+                    d.fonts.mono_bold,
+                    COLOR_TEXT_MAIN,
+                );
+                let gw = sel
+                    .map(|a| format!("GW: {}", join_or_dash(&a.default_gateways)))
+                    .unwrap_or_else(|| "GW: —".to_owned());
+                draw_text_line(
+                    hdc,
+                    &gw,
+                    pad_l,
+                    rc.top + scale(60, dpi),
+                    inner_w,
+                    scale(18, dpi),
+                    d.fonts.mono,
+                    COLOR_TEXT_MUTED,
+                );
+            }
+        }
+    }
+
+    // Left Card: Network Interfaces table
+    let left_card = scaled_rect(24, 250, 688, 398, dpi);
+    draw_card(hdc, &left_card, dpi);
+    draw_icon_chip(
+        hdc,
+        scale(42, dpi),
+        scale(262, dpi),
+        scale(30, dpi),
+        COLOR_PRIMARY_SOFT,
+        COLOR_PRIMARY,
+        "N",
+        d,
+    );
+    draw_text_line(
+        hdc,
+        "Network Interfaces",
+        scale(82, dpi),
+        scale(262, dpi),
+        scale(200, dpi),
+        scale(30, dpi),
+        d.fonts.title,
+        COLOR_TEXT_MAIN,
+    );
+    let count_str = d.visible_adapter_guids.len().to_string();
+    draw_pill(
+        hdc,
+        scale(232, dpi),
+        scale(266, dpi),
+        scale(28, dpi),
+        scale(22, dpi),
+        &count_str,
+        COLOR_SECONDARY_SOFT,
+        COLOR_SECONDARY_TEXT,
+        None,
+        d,
+    );
+    // Header bottom rule
+    fill_rect_color(
+        hdc,
+        &RECT {
+            left: left_card.left + 1,
+            top: scale(303, dpi),
+            right: left_card.right - 1,
+            bottom: scale(304, dpi),
+        },
+        COLOR_BORDER,
+    );
+
+    // Table header strip
+    let th_rc = RECT {
+        left: left_card.left + 1,
+        top: scale(304, dpi),
+        right: left_card.right - 1,
+        bottom: scale(340, dpi),
+    };
+    fill_rect_color(hdc, &th_rc, COLOR_INSET_BG);
+    fill_rect_color(
+        hdc,
+        &RECT {
+            left: th_rc.left,
+            top: th_rc.bottom - 1,
+            right: th_rc.right,
+            bottom: th_rc.bottom,
+        },
+        COLOR_BORDER,
+    );
+    let cols = [
+        (60, 128, "ADAPTER"),
+        (192, 76, "STATUS"),
+        (272, 92, "SPEED"),
+        (368, 114, "IPV4"),
+        (486, 128, "ACTIVE DNS"),
+        (618, 82, "MODE"),
+    ];
+    for (cx, cw, label) in cols {
+        draw_label_caps(
+            hdc,
+            label,
+            scale(cx, dpi),
+            th_rc.top + scale(10, dpi),
+            scale(cx + cw, dpi),
+            d,
+        );
+    }
+
+    // Table rows
+    let row_h = scale(44, dpi);
+    for vis_i in 0..5 {
+        let idx = d.adapters_scroll.saturating_add(vis_i);
+        let Some(guid) = d.visible_adapter_guids.get(idx) else {
+            break;
+        };
+        let Some(a) = d.cached_adapters.iter().find(|ad| &ad.id.guid == guid) else {
+            continue;
+        };
+        let ry = scale(340, dpi) + vis_i as i32 * row_h;
+        let row_rc = RECT {
+            left: left_card.left + 1,
+            top: ry,
+            right: left_card.right - 1,
+            bottom: ry + row_h,
+        };
+        let is_sel = idx == d.selected_adapter_idx;
+        if is_sel {
+            fill_rect_color(hdc, &row_rc, COLOR_ROW_SELECTED);
+        }
+        fill_rect_color(
+            hdc,
+            &RECT {
+                left: row_rc.left,
+                top: row_rc.bottom - 1,
+                right: row_rc.right,
+                bottom: row_rc.bottom,
+            },
+            COLOR_BORDER,
+        );
+        // Radio dot
+        let rcy = ry + row_h / 2;
+        let outer = RECT {
+            left: scale(38, dpi),
+            top: rcy - scale(7, dpi),
+            right: scale(52, dpi),
+            bottom: rcy + scale(7, dpi),
+        };
+        draw_circle(
+            hdc,
+            &outer,
+            COLOR_CARD_BG,
+            if is_sel {
+                COLOR_PRIMARY
+            } else {
+                COLOR_TEXT_OUTLINE
+            },
+        );
+        if is_sel {
+            let inner = RECT {
+                left: scale(41, dpi),
+                top: rcy - scale(4, dpi),
+                right: scale(49, dpi),
+                bottom: rcy + scale(4, dpi),
+            };
+            draw_circle(hdc, &inner, COLOR_PRIMARY, COLOR_PRIMARY);
+        }
+
+        let name = if a.has_default_route {
+            format!("{} *", a.friendly_name)
+        } else {
+            a.friendly_name.clone()
+        };
+        draw_text_line(
+            hdc,
+            &name,
+            scale(60, dpi),
+            ry,
+            scale(128, dpi),
+            row_h,
+            d.fonts.body_semi,
+            COLOR_TEXT_MAIN,
+        );
+
+        let (sbg, sfg, sdot) = if a.status.is_up() {
+            (COLOR_SUCCESS_BG, COLOR_SUCCESS_TEXT, Some(COLOR_SUCCESS))
+        } else {
+            (COLOR_ERROR_BG, COLOR_ERROR_TEXT, Some(COLOR_ERROR))
+        };
+        draw_pill(
+            hdc,
+            scale(192, dpi),
+            ry + scale(11, dpi),
+            scale(62, dpi),
+            scale(22, dpi),
+            &a.status.to_string(),
+            sbg,
+            sfg,
+            sdot,
+            d,
+        );
+
+        let spd = format_link_speed(a.link_speed_bps());
+        draw_text_line(
+            hdc,
+            &spd,
+            scale(272, dpi),
+            ry,
+            scale(92, dpi),
+            row_h,
+            d.fonts.mono,
+            COLOR_TEXT_MAIN,
+        );
+        let v4 = a
+            .ipv4_addresses
+            .first()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "—".to_owned());
+        draw_text_line(
+            hdc,
+            &v4,
+            scale(368, dpi),
+            ry,
+            scale(114, dpi),
+            row_h,
+            d.fonts.mono,
+            COLOR_TEXT_MAIN,
+        );
+        let dns_s = join_or_dash(&a.dns_servers);
+        draw_text_line(
+            hdc,
+            &dns_s,
+            scale(486, dpi),
+            ry,
+            scale(128, dpi),
+            row_h,
+            d.fonts.mono,
+            COLOR_TEXT_MAIN,
+        );
+        let mode = find_dns_cfg(&d.cached_dns, &a.id.guid)
+            .map(format_dns_mode_short)
+            .unwrap_or_else(|| "—".to_owned());
+        let (mbg, mfg) = if mode.starts_with("Static") {
+            (COLOR_PRIMARY_BADGE_BG, COLOR_PRIMARY)
+        } else {
+            (COLOR_NEUTRAL_BG, COLOR_TEXT_MUTED)
+        };
+        draw_pill(
+            hdc,
+            scale(618, dpi),
+            ry + scale(11, dpi),
+            scale(74, dpi),
+            scale(22, dpi),
+            &mode,
+            mbg,
+            mfg,
+            None,
+            d,
+        );
+    }
+
+    // Untruncated Address Inspector footer
+    let insp_rc = RECT {
+        left: left_card.left + 1,
+        top: scale(566, dpi),
+        right: left_card.right - 1,
+        bottom: left_card.bottom - 1,
+    };
+    fill_rect_color(hdc, &insp_rc, COLOR_INSET_BG);
+    fill_rect_color(
+        hdc,
+        &RECT {
+            left: insp_rc.left,
+            top: insp_rc.top,
+            right: insp_rc.right,
+            bottom: insp_rc.top + 1,
+        },
+        COLOR_BORDER,
+    );
+    draw_label_caps(
+        hdc,
+        "FULL IPV6 ADDRESS",
+        scale(44, dpi),
+        scale(578, dpi),
+        scale(420, dpi),
+        d,
+    );
+    let full_v6 = sel
+        .and_then(|a| a.ipv6_addresses.first())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| "None".to_owned());
+    let mut v6_rc = scaled_rect(44, 598, 390, 42, dpi);
+    draw_text_styled(
+        hdc,
+        &full_v6,
+        &mut v6_rc,
+        d.fonts.mono,
+        COLOR_TEXT_MAIN,
+        DT_LEFT | DT_WORDBREAK | DT_NOPREFIX,
+    );
+    draw_label_caps(
+        hdc,
+        "DEFAULT GATEWAYS",
+        scale(450, dpi),
+        scale(578, dpi),
+        scale(694, dpi),
+        d,
+    );
+    let full_gw = sel
+        .map(|a| join_or_dash(&a.default_gateways))
+        .unwrap_or_else(|| "—".to_owned());
+    let mut gw_rc = scaled_rect(450, 598, 244, 42, dpi);
+    draw_text_styled(
+        hdc,
+        &full_gw,
+        &mut gw_rc,
+        d.fonts.mono,
+        COLOR_TEXT_MAIN,
+        DT_LEFT | DT_WORDBREAK | DT_NOPREFIX,
+    );
+
+    // Right Card: Switch Adapter DNS
+    let right_card = scaled_rect(732, 250, 348, 398, dpi);
+    draw_card(hdc, &right_card, dpi);
+    draw_icon_chip(
+        hdc,
+        scale(752, dpi),
+        scale(268, dpi),
+        scale(32, dpi),
+        COLOR_PRIMARY_SOFT,
+        COLOR_PRIMARY,
+        "D",
+        d,
+    );
+    draw_text_line(
+        hdc,
+        "Switch Adapter DNS",
+        scale(794, dpi),
+        scale(266, dpi),
+        scale(260, dpi),
+        scale(20, dpi),
+        d.fonts.title,
+        COLOR_TEXT_MAIN,
+    );
+    let target_sub = sel
+        .map(|a| {
+            if a.has_default_route {
+                format!("Target: {} (Active Uplink)", a.friendly_name)
+            } else {
+                format!("Target: {}", a.friendly_name)
+            }
+        })
+        .unwrap_or_else(|| "Target: None".to_owned());
+    draw_text_line(
+        hdc,
+        &target_sub,
+        scale(794, dpi),
+        scale(287, dpi),
+        scale(266, dpi),
+        scale(18, dpi),
+        d.fonts.small,
+        COLOR_TEXT_MUTED,
+    );
+    draw_text_line(
+        hdc,
+        "DNS Profile",
+        scale(752, dpi),
+        scale(328, dpi),
+        scale(260, dpi),
+        scale(18, dpi),
+        d.fonts.body_semi,
+        COLOR_TEXT_MAIN,
+    );
+
+    // Profile Preview inset box
+    let prev_rc = scaled_rect(752, 396, 308, 118, dpi);
+    draw_round_rect(
+        hdc,
+        &prev_rc,
+        scale(8, dpi),
+        COLOR_INSET_BG,
+        COLOR_BORDER,
+        1,
+    );
+    draw_label_caps(
+        hdc,
+        "PROFILE PREVIEW",
+        prev_rc.left + scale(14, dpi),
+        prev_rc.top + scale(12, dpi),
+        prev_rc.right - scale(14, dpi),
+        d,
+    );
+    let preview_prof = get_combo_sel(d.cb_adapter_profile)
+        .and_then(|idx| d.profile_keys.get(idx))
+        .and_then(|key| d.cached_profiles.iter().find(|p| &p.key == key));
+    if let Some(p) = preview_prof {
+        let (v4_s, v6_s) = match &p.config {
+            DnsConfig::Dhcp => ("Router-assigned (DHCP)".to_owned(), "—".to_owned()),
+            DnsConfig::Static { ipv4, ipv6 } => (
+                format!("IPv4: {}", join_or_dash(ipv4)),
+                format!("IPv6: {}", join_or_dash(ipv6)),
+            ),
+        };
+        let ping_s = format_ping_label(p.last_latency_ms, p.last_latency_tested_unix);
+        let extra = format!(
+            "DoH: {} • DoT: {} • {}",
+            p.doh.mode.label(),
+            p.dot.mode.label(),
+            ping_s
+        );
+        draw_text_line(
+            hdc,
+            &v4_s,
+            prev_rc.left + scale(14, dpi),
+            prev_rc.top + scale(34, dpi),
+            prev_rc.right - prev_rc.left - scale(28, dpi),
+            scale(20, dpi),
+            d.fonts.mono,
+            COLOR_TEXT_MAIN,
+        );
+        draw_text_line(
+            hdc,
+            &v6_s,
+            prev_rc.left + scale(14, dpi),
+            prev_rc.top + scale(58, dpi),
+            prev_rc.right - prev_rc.left - scale(28, dpi),
+            scale(20, dpi),
+            d.fonts.mono,
+            COLOR_TEXT_MUTED,
+        );
+        draw_text_line(
+            hdc,
+            &extra,
+            prev_rc.left + scale(14, dpi),
+            prev_rc.top + scale(84, dpi),
+            prev_rc.right - prev_rc.left - scale(28, dpi),
+            scale(20, dpi),
+            d.fonts.small,
+            COLOR_PRIMARY,
+        );
+    }
+
+    // Divider above action buttons
+    fill_rect_color(
+        hdc,
+        &RECT {
+            left: scale(752, dpi),
+            top: scale(529, dpi),
+            right: scale(1060, dpi),
+            bottom: scale(530, dpi),
+        },
+        COLOR_BORDER,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Tab 1: DNS Profiles (Master-Detail Split)
+// ---------------------------------------------------------------------------
+
+fn paint_tab_profiles(hdc: HDC, d: &DashboardInternals) {
+    let dpi = d.dpi;
+
+    // Left Card: Saved DNS Profiles
+    let left_card = scaled_rect(24, 144, 610, 504, dpi);
+    draw_card(hdc, &left_card, dpi);
+    draw_icon_chip(
+        hdc,
+        scale(42, dpi),
+        scale(157, dpi),
+        scale(30, dpi),
+        COLOR_PRIMARY_SOFT,
+        COLOR_PRIMARY,
+        "P",
+        d,
+    );
+    draw_text_line(
+        hdc,
+        "Saved DNS Profiles",
+        scale(82, dpi),
+        scale(157, dpi),
+        scale(200, dpi),
+        scale(30, dpi),
+        d.fonts.title,
+        COLOR_TEXT_MAIN,
+    );
+    let count_s = d.cached_profiles.len().to_string();
+    draw_pill(
+        hdc,
+        scale(232, dpi),
+        scale(161, dpi),
+        scale(28, dpi),
+        scale(22, dpi),
+        &count_s,
+        COLOR_SECONDARY_SOFT,
+        COLOR_SECONDARY_TEXT,
+        None,
+        d,
+    );
+    fill_rect_color(
+        hdc,
+        &RECT {
+            left: left_card.left + 1,
+            top: scale(199, dpi),
+            right: left_card.right - 1,
+            bottom: scale(200, dpi),
+        },
+        COLOR_BORDER,
+    );
+
+    // Table header
+    let th_rc = RECT {
+        left: left_card.left + 1,
+        top: scale(200, dpi),
+        right: left_card.right - 1,
+        bottom: scale(236, dpi),
+    };
+    fill_rect_color(hdc, &th_rc, COLOR_INSET_BG);
+    fill_rect_color(
+        hdc,
+        &RECT {
+            left: th_rc.left,
+            top: th_rc.bottom - 1,
+            right: th_rc.right,
+            bottom: th_rc.bottom,
+        },
+        COLOR_BORDER,
+    );
+    for (cx, cw, label) in [
+        (38, 96, "KEY"),
+        (138, 140, "DISPLAY NAME"),
+        (282, 58, "MODE"),
+        (344, 86, "DOH"),
+        (434, 68, "PING"),
+        (506, 118, "IPV4"),
+    ] {
+        draw_label_caps(
+            hdc,
+            label,
+            scale(cx, dpi),
+            th_rc.top + scale(10, dpi),
+            scale(cx + cw, dpi),
+            d,
+        );
+    }
+
+    // Rows (8 visible at once — no scrolling needed for typical configs!)
+    let row_h = scale(46, dpi);
+    for vis_i in 0..8 {
+        let idx = d.profiles_scroll.saturating_add(vis_i);
+        let Some(p) = d.cached_profiles.get(idx) else {
+            break;
+        };
+        let ry = scale(236, dpi) + vis_i as i32 * row_h;
+        let row_rc = RECT {
+            left: left_card.left + 1,
+            top: ry,
+            right: left_card.right - 1,
+            bottom: ry + row_h,
+        };
+        if d.selected_profile_idx == Some(idx) {
+            fill_rect_color(hdc, &row_rc, COLOR_ROW_SELECTED);
+        }
+        fill_rect_color(
+            hdc,
+            &RECT {
+                left: row_rc.left,
+                top: row_rc.bottom - 1,
+                right: row_rc.right,
+                bottom: row_rc.bottom,
+            },
+            COLOR_BORDER,
+        );
+
+        draw_text_line(
+            hdc,
+            &p.key,
+            scale(38, dpi),
+            ry,
+            scale(96, dpi),
+            row_h,
+            d.fonts.mono_bold,
+            COLOR_TEXT_MAIN,
+        );
+        draw_text_line(
+            hdc,
+            &p.display_name,
+            scale(138, dpi),
+            ry,
+            scale(140, dpi),
+            row_h,
+            d.fonts.body,
+            COLOR_TEXT_MAIN,
+        );
+
+        let (mode_str, mbg, mfg, ipv4_str) = match &p.config {
+            DnsConfig::Dhcp => ("DHCP", COLOR_NEUTRAL_BG, COLOR_TEXT_MUTED, "—".to_owned()),
+            DnsConfig::Static { ipv4, .. } => (
+                "Static",
+                COLOR_PRIMARY_BADGE_BG,
+                COLOR_PRIMARY,
+                join_or_dash(ipv4),
+            ),
+        };
+        draw_pill(
+            hdc,
+            scale(282, dpi),
+            ry + scale(12, dpi),
+            scale(52, dpi),
+            scale(22, dpi),
+            mode_str,
+            mbg,
+            mfg,
+            None,
+            d,
+        );
+
+        let (enc_lbl, dbg, dfg) = match (p.doh.mode, p.dot.mode) {
+            (DohMode::Off, DotMode::Off) => ("Off", COLOR_INSET_BG, COLOR_TEXT_OUTLINE),
+            (DohMode::Off, DotMode::Strict) => {
+                ("DoT Strict", COLOR_PRIMARY_BADGE_BG, COLOR_PRIMARY)
+            }
+            (DohMode::Off, _) => ("DoT On", COLOR_SECONDARY_SOFT, COLOR_SECONDARY_TEXT),
+            (DohMode::Strict, DotMode::Off) => ("Strict", COLOR_PRIMARY_BADGE_BG, COLOR_PRIMARY),
+            (_, DotMode::Off) => (
+                p.doh.mode.label(),
+                COLOR_SECONDARY_SOFT,
+                COLOR_SECONDARY_TEXT,
+            ),
+            (_, _) => ("DoH + DoT", COLOR_PRIMARY_BADGE_BG, COLOR_PRIMARY),
+        };
+        draw_pill(
+            hdc,
+            scale(344, dpi),
+            ry + scale(12, dpi),
+            scale(82, dpi),
+            scale(22, dpi),
+            enc_lbl,
+            dbg,
+            dfg,
+            None,
+            d,
+        );
+
+        let ping_lbl = format_ping_label(p.last_latency_ms, p.last_latency_tested_unix);
+        let (pbg, pfg) = match (p.last_latency_ms, p.last_latency_tested_unix) {
+            (Some(ms), _) if ms <= 80 => (COLOR_SUCCESS_BG, COLOR_SUCCESS_TEXT),
+            (Some(ms), _) if ms <= 200 => (COLOR_WARNING_BG, COLOR_WARNING_TEXT),
+            (Some(_), _) => (COLOR_ERROR_BG, COLOR_ERROR_TEXT),
+            (None, Some(_)) => (COLOR_ERROR_BG, COLOR_ERROR_TEXT),
+            (None, None) => (COLOR_INSET_BG, COLOR_TEXT_OUTLINE),
+        };
+        draw_pill(
+            hdc,
+            scale(434, dpi),
+            ry + scale(12, dpi),
+            scale(62, dpi),
+            scale(22, dpi),
+            &ping_lbl,
+            pbg,
+            pfg,
+            None,
+            d,
+        );
+
+        draw_text_line(
+            hdc,
+            &ipv4_str,
+            scale(506, dpi),
+            ry,
+            scale(118, dpi),
+            row_h,
+            d.fonts.mono,
+            COLOR_TEXT_MUTED,
+        );
+    }
+
+    // Bottom footer strip inside left card
+    let bf_rc = RECT {
+        left: left_card.left + 1,
+        top: scale(606, dpi),
+        right: left_card.right - 1,
+        bottom: left_card.bottom - 1,
+    };
+    fill_rect_color(hdc, &bf_rc, COLOR_INSET_BG);
+    fill_rect_color(
+        hdc,
+        &RECT {
+            left: bf_rc.left,
+            top: bf_rc.top,
+            right: bf_rc.right,
+            bottom: bf_rc.top + 1,
+        },
+        COLOR_BORDER,
+    );
+    let mut hint_rc = RECT {
+        left: scale(178, dpi),
+        top: bf_rc.top,
+        right: bf_rc.right - scale(14, dpi),
+        bottom: bf_rc.bottom,
+    };
+    draw_text_styled(
+        hdc,
+        "Click any row to edit • Pings measure real UDP/53 RTT",
+        &mut hint_rc,
+        d.fonts.small,
+        COLOR_TEXT_OUTLINE,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
+
+    // Right Card: Profile Editor
+    let right_card = scaled_rect(654, 144, 426, 504, dpi);
+    draw_card(hdc, &right_card, dpi);
+    draw_icon_chip(
+        hdc,
+        scale(674, dpi),
+        scale(160, dpi),
+        scale(32, dpi),
+        COLOR_PRIMARY_SOFT,
+        COLOR_PRIMARY,
+        "E",
+        d,
+    );
+    draw_text_line(
+        hdc,
+        "Profile Editor",
+        scale(716, dpi),
+        scale(158, dpi),
+        scale(200, dpi),
+        scale(20, dpi),
+        d.fonts.title,
+        COLOR_TEXT_MAIN,
+    );
+    let ed_sub = d
+        .selected_profile_idx
+        .and_then(|i| d.cached_profiles.get(i))
+        .map(|p| format!("Editing `{}` or populate with a preset.", p.key))
+        .unwrap_or_else(|| "Create a new profile or pick a quick-fill preset.".to_owned());
+    draw_text_line(
+        hdc,
+        &ed_sub,
+        scale(716, dpi),
+        scale(179, dpi),
+        scale(340, dpi),
+        scale(18, dpi),
+        d.fonts.small,
+        COLOR_TEXT_MUTED,
+    );
+
+    draw_label_caps(
+        hdc,
+        "QUICK-FILL PRESETS",
+        scale(674, dpi),
+        scale(194, dpi),
+        scale(1060, dpi),
+        d,
+    );
+
+    // Field labels + rounded edit frames
+    draw_text_line(
+        hdc,
+        "Profile Key (a-z, 0-9, -)",
+        scale(674, dpi),
+        scale(240, dpi),
+        scale(240, dpi),
+        scale(17, dpi),
+        d.fonts.body_semi,
+        COLOR_TEXT_MAIN,
+    );
+    draw_text_line(
+        hdc,
+        "Mode",
+        scale(934, dpi),
+        scale(240, dpi),
+        scale(120, dpi),
+        scale(17, dpi),
+        d.fonts.body_semi,
+        COLOR_TEXT_MAIN,
+    );
+    draw_input_frame(hdc, 674, 258, 248, 28, dpi);
+
+    draw_text_line(
+        hdc,
+        "Display Name",
+        scale(674, dpi),
+        scale(290, dpi),
+        scale(260, dpi),
+        scale(17, dpi),
+        d.fonts.body_semi,
+        COLOR_TEXT_MAIN,
+    );
+    draw_input_frame(hdc, 674, 308, 386, 28, dpi);
+
+    draw_text_line(
+        hdc,
+        "IPv4 Servers (comma-separated)",
+        scale(674, dpi),
+        scale(340, dpi),
+        scale(320, dpi),
+        scale(17, dpi),
+        d.fonts.body_semi,
+        COLOR_TEXT_MAIN,
+    );
+    draw_input_frame(hdc, 674, 358, 386, 28, dpi);
+
+    draw_text_line(
+        hdc,
+        "IPv6 Servers (optional)",
+        scale(674, dpi),
+        scale(390, dpi),
+        scale(320, dpi),
+        scale(17, dpi),
+        d.fonts.body_semi,
+        COLOR_TEXT_MAIN,
+    );
+    draw_input_frame(hdc, 674, 408, 386, 28, dpi);
+
+    draw_text_line(
+        hdc,
+        "DoH (Win 11+)",
+        scale(674, dpi),
+        scale(440, dpi),
+        scale(136, dpi),
+        scale(17, dpi),
+        d.fonts.body_semi,
+        COLOR_TEXT_MAIN,
+    );
+    draw_text_line(
+        hdc,
+        "DoH URL (https://...)",
+        scale(822, dpi),
+        scale(440, dpi),
+        scale(238, dpi),
+        scale(17, dpi),
+        d.fonts.body_semi,
+        COLOR_TEXT_MAIN,
+    );
+    draw_input_frame(hdc, 822, 458, 238, 28, dpi);
+
+    draw_text_line(
+        hdc,
+        "DoT (24H2+)",
+        scale(674, dpi),
+        scale(490, dpi),
+        scale(136, dpi),
+        scale(17, dpi),
+        d.fonts.body_semi,
+        COLOR_TEXT_MAIN,
+    );
+    draw_text_line(
+        hdc,
+        "DoT Host (host[:853])",
+        scale(822, dpi),
+        scale(490, dpi),
+        scale(238, dpi),
+        scale(17, dpi),
+        d.fonts.body_semi,
+        COLOR_TEXT_MAIN,
+    );
+    draw_input_frame(hdc, 822, 508, 238, 28, dpi);
+
+    // Inline feedback line
+    let fb_color = if d.prof_feedback_is_error {
+        COLOR_ERROR
+    } else {
+        COLOR_TEXT_MUTED
+    };
+    draw_text_line(
+        hdc,
+        &d.prof_feedback,
+        scale(674, dpi),
+        scale(548, dpi),
+        scale(386, dpi),
+        scale(18, dpi),
+        d.fonts.small,
+        fb_color,
+    );
+
+    fill_rect_color(
+        hdc,
+        &RECT {
+            left: scale(674, dpi),
+            top: scale(577, dpi),
+            right: scale(1060, dpi),
+            bottom: scale(578, dpi),
+        },
+        COLOR_BORDER,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Tab 2: Internet Sharing (ICS)
+// ---------------------------------------------------------------------------
+
+fn paint_tab_ics(hdc: HDC, d: &DashboardInternals) {
+    let dpi = d.dpi;
+
+    // Left Card
+    let left_card = scaled_rect(24, 144, 688, 444, dpi);
+    draw_card(hdc, &left_card, dpi);
+    draw_icon_chip(
+        hdc,
+        scale(48, dpi),
+        scale(164, dpi),
+        scale(34, dpi),
+        COLOR_PRIMARY_SOFT,
+        COLOR_PRIMARY,
+        "S",
+        d,
+    );
+    draw_text_line(
+        hdc,
+        "Internet Connection Sharing",
+        scale(94, dpi),
+        scale(160, dpi),
+        scale(340, dpi),
+        scale(24, dpi),
+        d.fonts.headline,
+        COLOR_TEXT_MAIN,
+    );
+    draw_text_line(
+        hdc,
+        "Bridge internet from a public uplink to a private local adapter.",
+        scale(94, dpi),
+        scale(185, dpi),
+        scale(418, dpi),
+        scale(18, dpi),
+        d.fonts.small,
+        COLOR_TEXT_MUTED,
+    );
+    let (svc_lbl, sbg, sfg, sdot) = if d.ics_service_available {
+        (
+            "ICS Service: Available",
+            COLOR_SUCCESS_BG,
+            COLOR_SUCCESS_TEXT,
+            Some(COLOR_SUCCESS),
+        )
+    } else {
+        (
+            "ICS Service: Unavailable",
+            COLOR_WARNING_BG,
+            COLOR_WARNING_TEXT,
+            Some(COLOR_WARNING),
+        )
+    };
+    draw_pill(
+        hdc,
+        scale(528, dpi),
+        scale(169, dpi),
+        scale(160, dpi),
+        scale(24, dpi),
+        svc_lbl,
+        sbg,
+        sfg,
+        sdot,
+        d,
+    );
+    fill_rect_color(
+        hdc,
+        &RECT {
+            left: scale(48, dpi),
+            top: scale(216, dpi),
+            right: scale(688, dpi),
+            bottom: scale(217, dpi),
+        },
+        COLOR_BORDER,
+    );
+
+    // Current Active Bridge inset strip
+    let bridge_rc = scaled_rect(48, 232, 640, 58, dpi);
+    draw_round_rect(
+        hdc,
+        &bridge_rc,
+        scale(8, dpi),
+        COLOR_INSET_BG,
+        COLOR_BORDER,
+        1,
+    );
+    draw_text_line(
+        hdc,
+        "Current Active Bridge",
+        scale(68, dpi),
+        scale(232, dpi),
+        scale(200, dpi),
+        scale(58, dpi),
+        d.fonts.body_semi,
+        COLOR_TEXT_MAIN,
+    );
+    let pub_chip = scaled_rect(356, 245, 138, 32, dpi);
+    draw_round_rect(
+        hdc,
+        &pub_chip,
+        scale(6, dpi),
+        COLOR_CARD_BG,
+        COLOR_BORDER,
+        1,
+    );
+    let mut pub_t = pub_chip;
+    draw_text_styled(
+        hdc,
+        &format!("Public: {}", d.ics_public_label),
+        &mut pub_t,
+        d.fonts.mono,
+        COLOR_TEXT_MAIN,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+    );
+    let mut arr_rc = scaled_rect(498, 245, 30, 32, dpi);
+    draw_text_styled(
+        hdc,
+        "→",
+        &mut arr_rc,
+        d.fonts.title,
+        COLOR_TEXT_OUTLINE,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
+    let priv_chip = scaled_rect(532, 245, 138, 32, dpi);
+    draw_round_rect(
+        hdc,
+        &priv_chip,
+        scale(6, dpi),
+        COLOR_CARD_BG,
+        COLOR_BORDER,
+        1,
+    );
+    let mut priv_t = priv_chip;
+    draw_text_styled(
+        hdc,
+        &format!("Private: {}", d.ics_private_label),
+        &mut priv_t,
+        d.fonts.mono,
+        COLOR_TEXT_MAIN,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+    );
+
+    // Side-by-side adapter mapping boxes
+    let src_box = scaled_rect(48, 312, 290, 112, dpi);
+    draw_round_rect(
+        hdc,
+        &src_box,
+        scale(8, dpi),
+        COLOR_INSET_BG,
+        COLOR_BORDER,
+        1,
+    );
+    draw_label_caps(
+        hdc,
+        "SOURCE UPLINK",
+        scale(64, dpi),
+        scale(328, dpi),
+        scale(320, dpi),
+        d,
+    );
+    draw_text_line(
+        hdc,
+        "Public Adapter (Internet Source)",
+        scale(64, dpi),
+        scale(350, dpi),
+        scale(258, dpi),
+        scale(20, dpi),
+        d.fonts.body_semi,
+        COLOR_TEXT_MAIN,
+    );
+
+    let circle_rc = scaled_rect(350, 350, 36, 36, dpi);
+    draw_circle(hdc, &circle_rc, COLOR_NEUTRAL_BG, COLOR_BORDER);
+    let mut mid_arr = circle_rc;
+    draw_text_styled(
+        hdc,
+        "→",
+        &mut mid_arr,
+        d.fonts.title,
+        COLOR_PRIMARY,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
+
+    let dst_box = scaled_rect(398, 312, 290, 112, dpi);
+    draw_round_rect(
+        hdc,
+        &dst_box,
+        scale(8, dpi),
+        COLOR_INSET_BG,
+        COLOR_BORDER,
+        1,
+    );
+    draw_label_caps(
+        hdc,
+        "TARGET DOWNSTREAM",
+        scale(414, dpi),
+        scale(328, dpi),
+        scale(670, dpi),
+        d,
+    );
+    draw_text_line(
+        hdc,
+        "Private Adapter (Share To)",
+        scale(414, dpi),
+        scale(350, dpi),
+        scale(258, dpi),
+        scale(20, dpi),
+        d.fonts.body_semi,
+        COLOR_TEXT_MAIN,
+    );
+
+    // Conditional amber warning when fewer than 2 adapters are available
+    if d.ics_adapter_guids.len() < 2 {
+        let warn_rc = scaled_rect(48, 444, 640, 56, dpi);
+        draw_round_rect(
+            hdc,
+            &warn_rc,
+            scale(8, dpi),
+            COLOR_WARNING_BG,
+            COLOR_WARNING,
+            1,
+        );
+        let mut wt = RECT {
+            left: warn_rc.left + scale(16, dpi),
+            top: warn_rc.top + scale(10, dpi),
+            right: warn_rc.right - scale(16, dpi),
+            bottom: warn_rc.bottom - scale(8, dpi),
+        };
+        draw_text_styled(
+            hdc,
+            "Only one network adapter is currently detected. Connect a second distinct adapter (such as Wi-Fi or USB Ethernet) to enable Internet Connection Sharing.",
+            &mut wt,
+            d.fonts.small,
+            COLOR_WARNING_TEXT,
+            DT_LEFT | DT_WORDBREAK | DT_NOPREFIX,
+        );
+    }
+
+    fill_rect_color(
+        hdc,
+        &RECT {
+            left: scale(48, dpi),
+            top: scale(516, dpi),
+            right: scale(688, dpi),
+            bottom: scale(517, dpi),
+        },
+        COLOR_BORDER,
+    );
+
+    // Right Card: Requirements & Rollback
+    let side_card = scaled_rect(732, 144, 348, 290, dpi);
+    draw_card(hdc, &side_card, dpi);
+    draw_icon_chip(
+        hdc,
+        scale(752, dpi),
+        scale(164, dpi),
+        scale(32, dpi),
+        COLOR_PRIMARY_SOFT,
+        COLOR_PRIMARY,
+        "✓",
+        d,
+    );
+    draw_text_line(
+        hdc,
+        "ICS Requirements & Rollback",
+        scale(794, dpi),
+        scale(164, dpi),
+        scale(264, dpi),
+        scale(32, dpi),
+        d.fonts.title,
+        COLOR_TEXT_MAIN,
+    );
+
+    let items = [
+        "Requires at least two distinct network adapters (one public uplink, one private downstream).",
+        "Depends on the Windows `SharedAccess` service (status shown on the left).",
+        "If the second adapter fails to enable, NetToggle RS automatically rolls back the first adapter.",
+    ];
+    for (i, text) in items.iter().enumerate() {
+        let iy = scale(220 + i as i32 * 64, dpi);
+        let dot_rc = RECT {
+            left: scale(754, dpi),
+            top: iy + scale(4, dpi),
+            right: scale(766, dpi),
+            bottom: iy + scale(16, dpi),
+        };
+        draw_circle(hdc, &dot_rc, COLOR_PRIMARY_SOFT, COLOR_PRIMARY);
+        let mut t_rc = RECT {
+            left: scale(778, dpi),
+            top: iy,
+            right: scale(1058, dpi),
+            bottom: iy + scale(54, dpi),
+        };
+        draw_text_styled(
+            hdc,
+            text,
+            &mut t_rc,
+            d.fonts.small,
+            COLOR_TEXT_MUTED,
+            DT_LEFT | DT_WORDBREAK | DT_NOPREFIX,
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tab 3: Snapshots & Settings
+// ---------------------------------------------------------------------------
+
+fn paint_tab_settings(hdc: HDC, d: &DashboardInternals) {
+    let dpi = d.dpi;
+
+    // Left Card 1: Last Snapshot & Initial Backup (compact height to fit Updates card below)
+    let snap_card = scaled_rect(24, 144, 420, 258, dpi);
+    draw_card(hdc, &snap_card, dpi);
+    draw_icon_chip(
+        hdc,
+        scale(44, dpi),
+        scale(156, dpi),
+        scale(30, dpi),
+        COLOR_PRIMARY_SOFT,
+        COLOR_PRIMARY,
+        "H",
+        d,
+    );
+    draw_text_line(
+        hdc,
+        "Last Snapshot",
+        scale(84, dpi),
+        scale(156, dpi),
+        scale(180, dpi),
+        scale(30, dpi),
+        d.fonts.title,
+        COLOR_TEXT_MAIN,
+    );
+    let badge_txt = if d.has_last_snap {
+        format!("{} adapter(s)", d.last_snap_adapters)
+    } else {
+        "None".to_owned()
+    };
+    draw_pill(
+        hdc,
+        scale(338, dpi),
+        scale(160, dpi),
+        scale(86, dpi),
+        scale(22, dpi),
+        &badge_txt,
+        COLOR_NEUTRAL_BG,
+        COLOR_TEXT_MUTED,
+        None,
+        d,
+    );
+
+    draw_label_caps(
+        hdc,
+        "TRIGGER REASON",
+        scale(44, dpi),
+        scale(194, dpi),
+        scale(226, dpi),
+        d,
+    );
+    draw_text_line(
+        hdc,
+        d.last_snap_reason.as_deref().unwrap_or("None yet"),
+        scale(44, dpi),
+        scale(210, dpi),
+        scale(182, dpi),
+        scale(20, dpi),
+        d.fonts.mono,
+        COLOR_TEXT_MAIN,
+    );
+
+    draw_label_caps(
+        hdc,
+        "SAVED AT",
+        scale(234, dpi),
+        scale(194, dpi),
+        scale(424, dpi),
+        d,
+    );
+    draw_text_line(
+        hdc,
+        d.last_snap_time.as_deref().unwrap_or("—"),
+        scale(234, dpi),
+        scale(210, dpi),
+        scale(190, dpi),
+        scale(20, dpi),
+        d.fonts.small,
+        COLOR_TEXT_MAIN,
+    );
+
+    let path_rc = scaled_rect(44, 236, 380, 62, dpi);
+    draw_round_rect(
+        hdc,
+        &path_rc,
+        scale(8, dpi),
+        COLOR_INSET_BG,
+        COLOR_BORDER,
+        1,
+    );
+    draw_label_caps(
+        hdc,
+        "SNAPSHOT FILE",
+        path_rc.left + scale(12, dpi),
+        path_rc.top + scale(7, dpi),
+        path_rc.right - scale(12, dpi),
+        d,
+    );
+    let mut path_t = RECT {
+        left: path_rc.left + scale(12, dpi),
+        top: path_rc.top + scale(24, dpi),
+        right: path_rc.right - scale(12, dpi),
+        bottom: path_rc.bottom - scale(6, dpi),
+    };
+    draw_text_styled(
+        hdc,
+        &d.snapshot_path_str,
+        &mut path_t,
+        d.fonts.mono,
+        COLOR_TEXT_MAIN,
+        DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX,
+    );
+
+    let init_text = d.init_snap_info.as_deref().unwrap_or(
+        "Initial backup (never overwritten): created automatically before your next change.",
+    );
+    let mut init_rc = scaled_rect(44, 305, 380, 36, dpi);
+    draw_text_styled(
+        hdc,
+        &format!("Initial backup: {init_text}"),
+        &mut init_rc,
+        d.fonts.small,
+        if d.has_initial_snap {
+            COLOR_SUCCESS_TEXT
+        } else {
+            COLOR_TEXT_MUTED
+        },
+        DT_LEFT | DT_WORDBREAK | DT_NOPREFIX,
+    );
+
+    fill_rect_color(
+        hdc,
+        &RECT {
+            left: scale(44, dpi),
+            top: scale(346, dpi),
+            right: scale(424, dpi),
+            bottom: scale(347, dpi),
+        },
+        COLOR_BORDER,
+    );
+
+    // Left Card 2: Updates, Files & Shortcuts
+    let util_card = scaled_rect(24, 416, 420, 232, dpi);
+    draw_card(hdc, &util_card, dpi);
+    draw_text_line(
+        hdc,
+        "Updates, Files & Shortcuts",
+        scale(44, dpi),
+        scale(427, dpi),
+        scale(360, dpi),
+        scale(22, dpi),
+        d.fonts.title,
+        COLOR_TEXT_MAIN,
+    );
+    let (upd_text, upd_color) = match &d.update_state {
+        UpdateUiState::Idle => (
+            format!(
+                "Current: v{} • Check GitHub Releases for updates",
+                env!("CARGO_PKG_VERSION")
+            ),
+            COLOR_TEXT_MUTED,
+        ),
+        UpdateUiState::Checking => (
+            "Checking GitHub Releases for updates...".to_owned(),
+            COLOR_TEXT_MUTED,
+        ),
+        UpdateUiState::UpToDate { latest } => (
+            format!(
+                "Up to date (v{}, latest v{latest})",
+                env!("CARGO_PKG_VERSION")
+            ),
+            COLOR_SUCCESS_TEXT,
+        ),
+        UpdateUiState::Available(info) => (
+            format!(
+                "Update available: v{} (current v{})",
+                info.version,
+                env!("CARGO_PKG_VERSION")
+            ),
+            COLOR_PRIMARY,
+        ),
+        UpdateUiState::Installing { version } => (
+            format!("Downloading & verifying v{version}..."),
+            COLOR_PRIMARY,
+        ),
+        UpdateUiState::Failed(err) => (format!("Update error: {err}"), COLOR_ERROR),
+    };
+    draw_text_line(
+        hdc,
+        &upd_text,
+        scale(44, dpi),
+        scale(449, dpi),
+        scale(380, dpi),
+        scale(18, dpi),
+        d.fonts.small,
+        upd_color,
+    );
+
+    // Right Card: Notifications & Safety Guardrails
+    let set_card = scaled_rect(464, 144, 616, 504, dpi);
+    draw_card(hdc, &set_card, dpi);
+    draw_icon_chip(
+        hdc,
+        scale(484, dpi),
+        scale(162, dpi),
+        scale(34, dpi),
+        COLOR_PRIMARY_SOFT,
+        COLOR_PRIMARY,
+        "T",
+        d,
+    );
+    draw_text_line(
+        hdc,
+        "Notifications & Safety Guardrails",
+        scale(530, dpi),
+        scale(159, dpi),
+        scale(440, dpi),
+        scale(24, dpi),
+        d.fonts.headline,
+        COLOR_TEXT_MAIN,
+    );
+    draw_text_line(
+        hdc,
+        "Configure link alerts, restart confirmations, and automatic rollback timing.",
+        scale(530, dpi),
+        scale(184, dpi),
+        scale(480, dpi),
+        scale(18, dpi),
+        d.fonts.small,
+        COLOR_TEXT_MUTED,
+    );
+    fill_rect_color(
+        hdc,
+        &RECT {
+            left: scale(484, dpi),
+            top: scale(214, dpi),
+            right: scale(1060, dpi),
+            bottom: scale(215, dpi),
+        },
+        COLOR_BORDER,
+    );
+
+    draw_label_caps(
+        hdc,
+        "ALERTS & CONFIRMATIONS",
+        scale(484, dpi),
+        scale(226, dpi),
+        scale(1060, dpi),
+        d,
+    );
+    let toggles = [
+        (
+            244,
+            "Show notification when a network link drops",
+            "Alerts you immediately if an active adapter loses carrier or IP connectivity.",
+        ),
+        (
+            310,
+            "Show notification when a network link recovers",
+            "Sends a balloon confirmation once the adapter re-establishes an active link.",
+        ),
+        (
+            376,
+            "Ask for confirmation before restarting the active uplink adapter",
+            "Prevents accidental disconnects during remote sessions or active downloads.",
+        ),
+    ];
+    for (ty, title, desc) in toggles {
+        let trc = scaled_rect(484, ty, 576, 56, dpi);
+        draw_round_rect(hdc, &trc, scale(8, dpi), COLOR_INSET_BG, COLOR_BORDER, 1);
+        draw_text_line(
+            hdc,
+            title,
+            scale(502, dpi),
+            scale(ty + 10, dpi),
+            scale(486, dpi),
+            scale(19, dpi),
+            d.fonts.body_semi,
+            COLOR_TEXT_MAIN,
+        );
+        draw_text_line(
+            hdc,
+            desc,
+            scale(502, dpi),
+            scale(ty + 30, dpi),
+            scale(486, dpi),
+            scale(18, dpi),
+            d.fonts.small,
+            COLOR_TEXT_MUTED,
+        );
+    }
+
+    draw_label_caps(
+        hdc,
+        "TIMING & AUTO-REVERT",
+        scale(484, dpi),
+        scale(448, dpi),
+        scale(1060, dpi),
+        d,
+    );
+    for (ix, label, hint) in [
+        (484, "Auto-revert timeout (s)", "Set to 0 to disable"),
+        (
+            681,
+            "Restart wait delay (ms)",
+            "Valid range: 100 – 30000 ms",
+        ),
+        (878, "Debounce (ms)", "Valid range: 50 – 5000 ms"),
+    ] {
+        draw_text_line(
+            hdc,
+            label,
+            scale(ix, dpi),
+            scale(472, dpi),
+            scale(182, dpi),
+            scale(18, dpi),
+            d.fonts.body_semi,
+            COLOR_TEXT_MAIN,
+        );
+        draw_input_frame(hdc, ix, 494, 182, 30, dpi);
+        draw_text_line(
+            hdc,
+            hint,
+            scale(ix, dpi),
+            scale(529, dpi),
+            scale(182, dpi),
+            scale(16, dpi),
+            d.fonts.small,
+            COLOR_TEXT_OUTLINE,
+        );
+    }
+
+    fill_rect_color(
+        hdc,
+        &RECT {
+            left: scale(484, dpi),
+            top: scale(578, dpi),
+            right: scale(1060, dpi),
+            bottom: scale(579, dpi),
+        },
+        COLOR_BORDER,
+    );
+}
+
+fn format_ping_label(latency_ms: Option<u32>, tested_unix: Option<u64>) -> String {
+    match (latency_ms, tested_unix) {
+        (Some(ms), _) => format!("{ms} ms"),
+        (None, Some(_)) => "Timeout".to_owned(),
+        (None, None) => "—".to_owned(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Low-level GDI Drawing Primitives (RAII-guarded)
+// ---------------------------------------------------------------------------
+
+fn scaled_rect(x: i32, y: i32, w: i32, h: i32, dpi: u32) -> RECT {
+    RECT {
+        left: scale(x, dpi),
+        top: scale(y, dpi),
+        right: scale(x + w, dpi),
+        bottom: scale(y + h, dpi),
+    }
+}
+
+fn lerp_color(a: COLORREF, b: COLORREF, t: f32) -> COLORREF {
+    let ar = (a.0 & 0xFF) as f32;
+    let ag = ((a.0 >> 8) & 0xFF) as f32;
+    let ab = ((a.0 >> 16) & 0xFF) as f32;
+    let br = (b.0 & 0xFF) as f32;
+    let bg = ((b.0 >> 8) & 0xFF) as f32;
+    let bb = ((b.0 >> 16) & 0xFF) as f32;
+    rgb(
+        (ar + (br - ar) * t).round() as u8,
+        (ag + (bg - ag) * t).round() as u8,
+        (ab + (bb - ab) * t).round() as u8,
+    )
+}
+
+fn fill_rect_color(hdc: HDC, rc: &RECT, color: COLORREF) {
+    // SAFETY: Brush is deleted automatically by `GdiObjectGuard`.
+    let brush = unsafe { CreateSolidBrush(color) };
+    let _g = GdiObjectGuard(HGDIOBJ(brush.0));
+    unsafe {
+        FillRect(hdc, rc, brush);
+    }
+}
+
+fn draw_round_rect(hdc: HDC, rc: &RECT, radius: i32, fill: COLORREF, border: COLORREF, pen_w: i32) {
+    // SAFETY: Pen and brush are owned and released by `GdiObjectGuard`.
+    unsafe {
+        let brush = CreateSolidBrush(fill);
+        let _bg = GdiObjectGuard(HGDIOBJ(brush.0));
+        let pen = CreatePen(PS_SOLID, pen_w, border);
+        let _pg = GdiObjectGuard(HGDIOBJ(pen.0));
+        let old_b = SelectObject(hdc, HGDIOBJ(brush.0));
+        let old_p = SelectObject(hdc, HGDIOBJ(pen.0));
+        let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
+        SelectObject(hdc, old_b);
+        SelectObject(hdc, old_p);
+    }
+}
+
+fn draw_circle(hdc: HDC, rc: &RECT, fill: COLORREF, border: COLORREF) {
+    // SAFETY: Pen and brush are owned and released by `GdiObjectGuard`.
+    unsafe {
+        let brush = CreateSolidBrush(fill);
+        let _bg = GdiObjectGuard(HGDIOBJ(brush.0));
+        let pen = CreatePen(PS_SOLID, 1, border);
+        let _pg = GdiObjectGuard(HGDIOBJ(pen.0));
+        let old_b = SelectObject(hdc, HGDIOBJ(brush.0));
+        let old_p = SelectObject(hdc, HGDIOBJ(pen.0));
+        let _ = Ellipse(hdc, rc.left, rc.top, rc.right, rc.bottom);
+        SelectObject(hdc, old_b);
+        SelectObject(hdc, old_p);
+    }
+}
+
+fn draw_line(hdc: HDC, x1: i32, y1: i32, x2: i32, y2: i32, color: COLORREF, width: i32) {
+    // SAFETY: Pen is owned and released by `GdiObjectGuard`.
+    unsafe {
+        let pen = CreatePen(PS_SOLID, width, color);
+        let _pg = GdiObjectGuard(HGDIOBJ(pen.0));
+        let old_p = SelectObject(hdc, HGDIOBJ(pen.0));
+        let _ = MoveToEx(hdc, x1, y1, None);
+        let _ = LineTo(hdc, x2, y2);
+        SelectObject(hdc, old_p);
+    }
+}
+
+fn draw_check_glyph(hdc: HDC, rc: &RECT, color: COLORREF, dpi: u32) {
+    let x1 = rc.left + scale(4, dpi);
+    let y1 = rc.top + scale(8, dpi);
+    let x2 = rc.left + scale(7, dpi);
+    let y2 = rc.top + scale(11, dpi);
+    let x3 = rc.left + scale(12, dpi);
+    let y3 = rc.top + scale(5, dpi);
+    draw_line(hdc, x1, y1, x2, y2, color, 2);
+    draw_line(hdc, x2, y2, x3, y3, color, 2);
+}
+
+fn draw_card(hdc: HDC, rc: &RECT, dpi: u32) {
+    let shadow = RECT {
+        left: rc.left,
+        top: rc.top + 1,
+        right: rc.right,
+        bottom: rc.bottom + 2,
+    };
+    draw_round_rect(hdc, &shadow, scale(14, dpi), COLOR_SHADOW, COLOR_SHADOW, 1);
+    draw_round_rect(hdc, rc, scale(14, dpi), COLOR_CARD_BG, COLOR_BORDER, 1);
+}
+
+fn draw_input_frame(hdc: HDC, x: i32, y: i32, w: i32, h: i32, dpi: u32) {
+    let rc = scaled_rect(x, y, w, h, dpi);
+    draw_round_rect(
+        hdc,
+        &rc,
+        scale(6, dpi),
+        COLOR_CARD_BG,
+        COLOR_BORDER_STRONG,
+        1,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_icon_chip(
+    hdc: HDC,
+    x: i32,
+    y: i32,
+    sz: i32,
+    bg: COLORREF,
+    fg: COLORREF,
+    glyph: &str,
+    d: &DashboardInternals,
+) {
+    let rc = RECT {
+        left: x,
+        top: y,
+        right: x + sz,
+        bottom: y + sz,
+    };
+    draw_round_rect(hdc, &rc, scale(8, d.dpi), bg, bg, 1);
+    let cx = (rc.left + rc.right) / 2;
+    let cy = (rc.top + rc.bottom) / 2;
+    let s = scale(1, d.dpi).max(1);
+    match glyph {
+        "N" => {
+            draw_line(hdc, cx - 6 * s, cy + 2 * s, cx + 6 * s, cy + 2 * s, fg, 2);
+            draw_line(hdc, cx, cy - 5 * s, cx, cy + 2 * s, fg, 2);
+            for (nx, ny) in [
+                (cx, cy - 5 * s),
+                (cx - 6 * s, cy + 5 * s),
+                (cx + 6 * s, cy + 5 * s),
+            ] {
+                draw_circle(
+                    hdc,
+                    &RECT {
+                        left: nx - 2 * s,
+                        top: ny - 2 * s,
+                        right: nx + 2 * s,
+                        bottom: ny + 2 * s,
+                    },
+                    fg,
+                    fg,
+                );
+            }
+        }
+        "D" | "P" => {
+            for dy in [-5, 1] {
+                let bar = RECT {
+                    left: cx - 7 * s,
+                    top: cy + dy * s,
+                    right: cx + 7 * s,
+                    bottom: cy + (dy + 4) * s,
+                };
+                draw_round_rect(hdc, &bar, 2 * s, bg, fg, 1);
+                draw_circle(
+                    hdc,
+                    &RECT {
+                        left: bar.left + 2 * s,
+                        top: bar.top + s,
+                        right: bar.left + 4 * s,
+                        bottom: bar.top + 3 * s,
+                    },
+                    fg,
+                    fg,
+                );
+            }
+        }
+        "E" => {
+            draw_line(hdc, cx - 5 * s, cy + 5 * s, cx + 4 * s, cy - 4 * s, fg, 2);
+            draw_line(hdc, cx - 6 * s, cy + 6 * s, cx - 3 * s, cy + 5 * s, fg, 2);
+            draw_line(hdc, cx + 3 * s, cy - 6 * s, cx + 6 * s, cy - 3 * s, fg, 2);
+        }
+        "S" => {
+            draw_line(hdc, cx - 5 * s, cy - 4 * s, cx + 5 * s, cy, fg, 2);
+            draw_line(hdc, cx - 5 * s, cy + 4 * s, cx + 5 * s, cy, fg, 2);
+            for (nx, ny) in [
+                (cx - 5 * s, cy - 4 * s),
+                (cx - 5 * s, cy + 4 * s),
+                (cx + 5 * s, cy),
+            ] {
+                draw_circle(
+                    hdc,
+                    &RECT {
+                        left: nx - 2 * s,
+                        top: ny - 2 * s,
+                        right: nx + 2 * s,
+                        bottom: ny + 2 * s,
+                    },
+                    fg,
+                    fg,
+                );
+            }
+        }
+        "H" => {
+            draw_circle(
+                hdc,
+                &RECT {
+                    left: cx - 6 * s,
+                    top: cy - 6 * s,
+                    right: cx + 6 * s,
+                    bottom: cy + 6 * s,
+                },
+                bg,
+                fg,
+            );
+            draw_line(hdc, cx, cy, cx, cy - 4 * s, fg, 2);
+            draw_line(hdc, cx, cy, cx + 3 * s, cy + 2 * s, fg, 2);
+        }
+        "T" => {
+            for (dy, kx) in [(-3, -2), (3, 3)] {
+                draw_line(hdc, cx - 7 * s, cy + dy * s, cx + 7 * s, cy + dy * s, fg, 1);
+                draw_circle(
+                    hdc,
+                    &RECT {
+                        left: cx + (kx - 2) * s,
+                        top: cy + (dy - 2) * s,
+                        right: cx + (kx + 2) * s,
+                        bottom: cy + (dy + 2) * s,
+                    },
+                    fg,
+                    fg,
+                );
+            }
+        }
+        _ => {
+            let mut trc = rc;
+            draw_text_styled(
+                hdc,
+                glyph,
+                &mut trc,
+                d.fonts.body_semi,
+                fg,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_pill(
+    hdc: HDC,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    text: &str,
+    bg: COLORREF,
+    fg: COLORREF,
+    dot: Option<COLORREF>,
+    d: &DashboardInternals,
+) {
+    let rc = RECT {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    };
+    draw_round_rect(hdc, &rc, h, bg, bg, 1);
+    let text_left = if let Some(dot_col) = dot {
+        let ds = scale(6, d.dpi);
+        let cy = (rc.top + rc.bottom) / 2;
+        let drc = RECT {
+            left: rc.left + scale(8, d.dpi),
+            top: cy - ds / 2,
+            right: rc.left + scale(8, d.dpi) + ds,
+            bottom: cy + ds / 2,
+        };
+        draw_circle(hdc, &drc, dot_col, dot_col);
+        drc.right + scale(4, d.dpi)
+    } else {
+        rc.left + scale(4, d.dpi)
+    };
+    let mut trc = RECT {
+        left: text_left,
+        top: rc.top,
+        right: rc.right - scale(4, d.dpi),
+        bottom: rc.bottom,
+    };
+    draw_text_styled(
+        hdc,
+        text,
+        &mut trc,
+        d.fonts.small_bold,
+        fg,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+    );
+}
+
+fn draw_label_caps(hdc: HDC, text: &str, left: i32, top: i32, right: i32, d: &DashboardInternals) {
+    let mut rc = RECT {
+        left,
+        top,
+        right,
+        bottom: top + scale(16, d.dpi),
+    };
+    draw_text_styled(
+        hdc,
+        text,
+        &mut rc,
+        d.fonts.small_bold,
+        COLOR_TEXT_OUTLINE,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_text_line(
+    hdc: HDC,
+    text: &str,
+    left: i32,
+    top: i32,
+    width: i32,
+    height: i32,
+    font: HFONT,
+    color: COLORREF,
+) {
+    let mut rc = RECT {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    };
+    draw_text_styled(
+        hdc,
+        text,
+        &mut rc,
+        font,
+        color,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+    );
+}
+
+fn draw_text_styled(
+    hdc: HDC,
+    text: &str,
+    rc: &mut RECT,
+    font: HFONT,
+    color: COLORREF,
+    flags: windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT,
+) {
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    // SAFETY: `wide` and `rc` are live across `DrawTextW`; previous font is restored.
+    unsafe {
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, color);
+        let old_f = SelectObject(hdc, HGDIOBJ(font.0));
+        let _ = DrawTextW(hdc, &mut wide, rc, flags);
+        SelectObject(hdc, old_f);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Input Validation & Win32 Control Helpers
+// ---------------------------------------------------------------------------
+
 /// Validates profile editor fields before sending [`GuiCommand::SaveProfile`].
+#[allow(clippy::too_many_arguments)]
 pub fn validate_profile_inputs(
     key: &str,
     mode: &str,
     ipv4_raw: &str,
     ipv6_raw: &str,
+    doh_mode: DohMode,
+    doh_template: &str,
+    dot_mode: DotMode,
+    dot_host: &str,
 ) -> Result<(), String> {
     crate::config::normalize_profile_key(key).map_err(|e| e.to_string())?;
     if mode == "dhcp" {
@@ -2261,151 +5529,27 @@ pub fn validate_profile_inputs(
             return Err(":: is not a valid DNS server address.".to_owned());
         }
     }
+    let trimmed_url = doh_template.trim();
+    if !trimmed_url.is_empty() && !is_valid_doh_template(trimmed_url) {
+        return Err("DoH URL must start with `https://` and contain no spaces.".to_owned());
+    }
+    if doh_mode.requires_template() && trimmed_url.is_empty() {
+        return Err(format!(
+            "DoH mode `{}` requires an https:// template URL.",
+            doh_mode.label()
+        ));
+    }
+    let trimmed_host = dot_host.trim();
+    if !trimmed_host.is_empty() && !is_valid_dot_host(trimmed_host) {
+        return Err("DoT Host must be a hostname with optional :port (no https://).".to_owned());
+    }
+    if dot_mode.requires_host() && trimmed_host.is_empty() {
+        return Err(format!(
+            "DoT mode `{}` requires a hostname (e.g. one.one.one.one).",
+            dot_mode.label()
+        ));
+    }
     Ok(())
-}
-
-fn paint_window(hwnd: HWND, d: &DashboardInternals) {
-    let mut ps = PAINTSTRUCT::default();
-    // SAFETY: Paired with `EndPaint` below.
-    let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
-    let mut client = RECT::default();
-    // SAFETY: Reads client bounds of `hwnd`.
-    let _ = unsafe { GetClientRect(hwnd, &mut client) };
-    let header_h = scale(78, d.dpi);
-    let footer_top = scale(574, d.dpi);
-
-    // Background fill
-    // SAFETY: Valid `HDC`, `RECT`, and `HBRUSH`.
-    unsafe {
-        FillRect(hdc, &client, d.bg_brush);
-    }
-
-    // Header dark slate banner
-    let header_rc = RECT {
-        left: 0,
-        top: 0,
-        right: client.right,
-        bottom: header_h,
-    };
-    let header_brush = unsafe { CreateSolidBrush(COLOR_HEADER_BG) };
-    let _hb = GdiObjectGuard(HGDIOBJ(header_brush.0));
-    unsafe {
-        FillRect(hdc, &header_rc, header_brush);
-    }
-
-    // Footer tint
-    if client.bottom > footer_top {
-        let footer_rc = RECT {
-            left: 0,
-            top: footer_top,
-            right: client.right,
-            bottom: client.bottom,
-        };
-        unsafe {
-            FillRect(hdc, &footer_rc, d.footer_brush);
-        }
-    }
-
-    // Privilege badge pill in header
-    let badge_rc = RECT {
-        left: scale(172, d.dpi),
-        top: scale(18, d.dpi),
-        right: scale(340, d.dpi),
-        bottom: scale(38, d.dpi),
-    };
-    let badge_brush = unsafe { CreateSolidBrush(COLOR_BADGE_BG) };
-    let _bb = GdiObjectGuard(HGDIOBJ(badge_brush.0));
-    let badge_pen = unsafe { CreatePen(PS_SOLID, 1, rgb(51, 65, 85)) };
-    let _bp = GdiObjectGuard(HGDIOBJ(badge_pen.0));
-    unsafe {
-        let old_b = SelectObject(hdc, HGDIOBJ(badge_brush.0));
-        let old_p = SelectObject(hdc, HGDIOBJ(badge_pen.0));
-        let _ = RoundRect(
-            hdc,
-            badge_rc.left,
-            badge_rc.top,
-            badge_rc.right,
-            badge_rc.bottom,
-            scale(10, d.dpi),
-            scale(10, d.dpi),
-        );
-        SelectObject(hdc, old_b);
-        SelectObject(hdc, old_p);
-    }
-
-    // Live status dot
-    let dot_brush = unsafe { CreateSolidBrush(d.banner_color) };
-    let _db = GdiObjectGuard(HGDIOBJ(dot_brush.0));
-    let dot_pen = unsafe { CreatePen(PS_SOLID, 1, d.banner_color) };
-    let _dp = GdiObjectGuard(HGDIOBJ(dot_pen.0));
-    unsafe {
-        let old_b = SelectObject(hdc, HGDIOBJ(dot_brush.0));
-        let old_p = SelectObject(hdc, HGDIOBJ(dot_pen.0));
-        let _ = Ellipse(
-            hdc,
-            scale(20, d.dpi),
-            scale(50, d.dpi),
-            scale(30, d.dpi),
-            scale(60, d.dpi),
-        );
-        SelectObject(hdc, old_b);
-        SelectObject(hdc, old_p);
-    }
-
-    // Draw title, badge text, and subtitle
-    unsafe {
-        SetBkMode(hdc, TRANSPARENT);
-        let old_f = SelectObject(hdc, HGDIOBJ(d.font_title.0));
-        SetTextColor(hdc, COLOR_HEADER_TEXT);
-        let mut title_rc = RECT {
-            left: scale(20, d.dpi),
-            top: scale(12, d.dpi),
-            right: scale(170, d.dpi),
-            bottom: scale(42, d.dpi),
-        };
-        draw_text(hdc, &d.banner_title, &mut title_rc);
-
-        SelectObject(hdc, HGDIOBJ(d.font_small.0));
-        SetTextColor(hdc, COLOR_HEADER_SUB);
-        let badge_label = if d.elevated {
-            "Administrator"
-        } else {
-            "Standard User (Auto UAC)"
-        };
-        let mut b_text_rc = RECT {
-            left: badge_rc.left + scale(8, d.dpi),
-            top: badge_rc.top,
-            right: badge_rc.right - scale(4, d.dpi),
-            bottom: badge_rc.bottom,
-        };
-        draw_text(hdc, badge_label, &mut b_text_rc);
-
-        SelectObject(hdc, HGDIOBJ(d.font_ui.0));
-        SetTextColor(hdc, COLOR_HEADER_SUB);
-        let mut sub_rc = RECT {
-            left: scale(38, d.dpi),
-            top: scale(44, d.dpi),
-            right: scale(592, d.dpi),
-            bottom: scale(68, d.dpi),
-        };
-        draw_text(hdc, &d.banner_subtitle, &mut sub_rc);
-
-        SelectObject(hdc, old_f);
-        let _ = EndPaint(hwnd, &ps);
-    }
-}
-
-fn draw_text(hdc: HDC, text: &str, rc: &mut RECT) {
-    let mut wide: Vec<u16> = text.encode_utf16().collect();
-    // SAFETY: `wide` is mutable as required by `DrawTextW`, `rc` is valid stack memory.
-    unsafe {
-        let _ = DrawTextW(
-            hdc,
-            &mut wide,
-            rc,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-        );
-    }
 }
 
 fn confirm_box(hwnd: HWND, title: &str, body: &str) -> bool {
@@ -2425,119 +5569,6 @@ fn confirm_box(hwnd: HWND, title: &str, body: &str) -> bool {
         )
     };
     res == windows::Win32::UI::WindowsAndMessaging::IDYES
-}
-
-fn insert_tab(tab_ctrl: HWND, index: usize, label: &str) {
-    let mut wide = str_to_utf16_nul(label, "tab_label").unwrap_or_else(|_| vec![0]);
-    let item = TCITEMW {
-        mask: TCIF_TEXT,
-        pszText: windows::core::PWSTR(wide.as_mut_ptr()),
-        ..TCITEMW::default()
-    };
-    // SAFETY: `item` and `wide` stay alive across the synchronous `SendMessageW`.
-    unsafe {
-        let _ = SendMessageW(
-            tab_ctrl,
-            TCM_INSERTITEMW,
-            Some(WPARAM(index)),
-            Some(LPARAM((&item as *const TCITEMW) as isize)),
-        );
-    }
-}
-
-fn configure_listview(lv: HWND, columns: &[(&str, i32)]) {
-    // SAFETY: Enables smooth double-buffered full-row selection on `SysListView32`.
-    unsafe {
-        let _ = SendMessageW(
-            lv,
-            LVM_SETEXTENDEDLISTVIEWSTYLE,
-            Some(WPARAM(0)),
-            Some(LPARAM(
-                (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize,
-            )),
-        );
-    }
-    for (idx, (title, width)) in columns.iter().enumerate() {
-        let mut wide = str_to_utf16_nul(title, "col_title").unwrap_or_else(|_| vec![0]);
-        let col = LVCOLUMNW {
-            mask: LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM,
-            cx: *width,
-            pszText: windows::core::PWSTR(wide.as_mut_ptr()),
-            iSubItem: idx as i32,
-            ..LVCOLUMNW::default()
-        };
-        // SAFETY: `col` and `wide` live throughout `SendMessageW`.
-        unsafe {
-            let _ = SendMessageW(
-                lv,
-                LVM_INSERTCOLUMNW,
-                Some(WPARAM(idx)),
-                Some(LPARAM((&col as *const LVCOLUMNW) as isize)),
-            );
-        }
-    }
-}
-
-fn clear_listview(lv: HWND) {
-    // SAFETY: Clears all rows from `SysListView32`.
-    unsafe {
-        let _ = SendMessageW(lv, LVM_DELETEALLITEMS, Some(WPARAM(0)), Some(LPARAM(0)));
-    }
-}
-
-fn insert_listview_row(lv: HWND, row: usize, values: &[&str]) {
-    let Some(first) = values.first() else {
-        return;
-    };
-    let mut wide0 = str_to_utf16_nul(first, "lv_item").unwrap_or_else(|_| vec![0]);
-    let item = LVITEMW {
-        mask: LVIF_TEXT,
-        iItem: row as i32,
-        iSubItem: 0,
-        pszText: windows::core::PWSTR(wide0.as_mut_ptr()),
-        ..LVITEMW::default()
-    };
-    // SAFETY: `item` and `wide0` remain live across synchronous insertion.
-    unsafe {
-        let _ = SendMessageW(
-            lv,
-            LVM_INSERTITEMW,
-            Some(WPARAM(0)),
-            Some(LPARAM((&item as *const LVITEMW) as isize)),
-        );
-    }
-
-    for (sub_idx, val) in values.iter().enumerate().skip(1) {
-        let mut wide = str_to_utf16_nul(val, "lv_subitem").unwrap_or_else(|_| vec![0]);
-        let sub_item = LVITEMW {
-            iSubItem: sub_idx as i32,
-            pszText: windows::core::PWSTR(wide.as_mut_ptr()),
-            ..LVITEMW::default()
-        };
-        // SAFETY: `sub_item` and `wide` remain live across synchronous text update.
-        unsafe {
-            let _ = SendMessageW(
-                lv,
-                LVM_SETITEMTEXTW,
-                Some(WPARAM(row)),
-                Some(LPARAM((&sub_item as *const LVITEMW) as isize)),
-            );
-        }
-    }
-}
-
-fn get_listview_sel(lv: HWND) -> Option<usize> {
-    // SAFETY: Queries index of currently selected row (`-1` if none).
-    let idx = unsafe {
-        SendMessageW(
-            lv,
-            LVM_GETNEXTITEM,
-            Some(WPARAM(usize::MAX)),
-            Some(LPARAM(LVNI_SELECTED as isize)),
-        )
-    }
-    .0;
-    usize::try_from(idx).ok()
 }
 
 fn reset_combo(cb: HWND) {
@@ -2573,29 +5604,6 @@ fn get_combo_sel(cb: HWND) -> Option<usize> {
     usize::try_from(idx).ok()
 }
 
-fn set_checkbox(chk: HWND, checked: bool) {
-    let state = if checked {
-        BST_CHECKED.0
-    } else {
-        BST_UNCHECKED.0
-    };
-    // SAFETY: Updates button check state.
-    unsafe {
-        let _ = SendMessageW(
-            chk,
-            BM_SETCHECK,
-            Some(WPARAM(state as usize)),
-            Some(LPARAM(0)),
-        );
-    }
-}
-
-fn get_checkbox(chk: HWND) -> bool {
-    // SAFETY: Reads button check state.
-    let res = unsafe { SendMessageW(chk, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))) }.0;
-    res == BST_CHECKED.0 as isize
-}
-
 fn set_text(hwnd: HWND, text: &str) {
     let wide = str_to_utf16_nul(text, "window_text").unwrap_or_else(|_| vec![0]);
     // SAFETY: `wide` is NUL-terminated and live during `SetWindowTextW`.
@@ -2624,22 +5632,141 @@ mod tests {
     use super::*;
 
     #[test]
-    fn validate_profile_inputs_checks_keys_and_ips() {
+    fn validate_profile_inputs_checks_keys_ips_and_doh() {
         assert!(
             validate_profile_inputs(
                 "adguard-family",
                 "static",
                 "94.140.14.15, 94.140.15.16",
-                "2a10:50c0::bad1:ff"
+                "2a10:50c0::bad1:ff",
+                DohMode::AutoFallback,
+                "https://family.adguard-dns.com/dns-query",
+                DotMode::Strict,
+                "family.adguard-dns.com",
             )
             .is_ok()
         );
-        assert!(validate_profile_inputs("dhcp", "dhcp", "", "").is_ok());
-        assert!(validate_profile_inputs("bad key", "static", "1.1.1.1", "").is_err());
-        assert!(validate_profile_inputs("empty", "static", "", "").is_err());
-        assert!(validate_profile_inputs("badip", "static", "999.0.0.1", "").is_err());
-        assert!(validate_profile_inputs("zero", "static", "0.0.0.0", "").is_err());
-        assert!(validate_profile_inputs("zerov6", "static", "", "::").is_err());
+        assert!(
+            validate_profile_inputs("dhcp", "dhcp", "", "", DohMode::Off, "", DotMode::Off, "")
+                .is_ok()
+        );
+        assert!(
+            validate_profile_inputs(
+                "bad key",
+                "static",
+                "1.1.1.1",
+                "",
+                DohMode::Off,
+                "",
+                DotMode::Off,
+                ""
+            )
+            .is_err()
+        );
+        assert!(
+            validate_profile_inputs(
+                "empty",
+                "static",
+                "",
+                "",
+                DohMode::Off,
+                "",
+                DotMode::Off,
+                ""
+            )
+            .is_err()
+        );
+        assert!(
+            validate_profile_inputs(
+                "badip",
+                "static",
+                "999.0.0.1",
+                "",
+                DohMode::Off,
+                "",
+                DotMode::Off,
+                ""
+            )
+            .is_err()
+        );
+        assert!(
+            validate_profile_inputs(
+                "zero",
+                "static",
+                "0.0.0.0",
+                "",
+                DohMode::Off,
+                "",
+                DotMode::Off,
+                ""
+            )
+            .is_err()
+        );
+        assert!(
+            validate_profile_inputs(
+                "zerov6",
+                "static",
+                "",
+                "::",
+                DohMode::Off,
+                "",
+                DotMode::Off,
+                ""
+            )
+            .is_err()
+        );
+        assert!(
+            validate_profile_inputs(
+                "strict-no-url",
+                "static",
+                "1.1.1.1",
+                "",
+                DohMode::Strict,
+                "",
+                DotMode::Off,
+                ""
+            )
+            .is_err()
+        );
+        assert!(
+            validate_profile_inputs(
+                "bad-url",
+                "static",
+                "1.1.1.1",
+                "",
+                DohMode::Auto,
+                "http://insecure.example/dns",
+                DotMode::Off,
+                ""
+            )
+            .is_err()
+        );
+        assert!(
+            validate_profile_inputs(
+                "dot-no-host",
+                "static",
+                "1.1.1.1",
+                "",
+                DohMode::Off,
+                "",
+                DotMode::Strict,
+                ""
+            )
+            .is_err()
+        );
+        assert!(
+            validate_profile_inputs(
+                "dot-bad-host",
+                "static",
+                "1.1.1.1",
+                "",
+                DohMode::Off,
+                "",
+                DotMode::AutoFallback,
+                "https://one.one.one.one"
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -2647,6 +5774,8 @@ mod tests {
         let both_dhcp = AdapterDnsConfig {
             ipv4: DnsFamilyConfig::Dhcp,
             ipv6: DnsFamilyConfig::Dhcp,
+            doh: DohSettings::default(),
+            dot: DotSettings::default(),
         };
         assert_eq!(format_dns_mode_short(&both_dhcp), "DHCP");
 
@@ -2655,7 +5784,15 @@ mod tests {
                 servers: vec![Ipv4Addr::new(94, 140, 14, 14)],
             },
             ipv6: DnsFamilyConfig::Unavailable,
+            doh: DohSettings::default(),
+            dot: DotSettings::default(),
         };
         assert_eq!(format_dns_mode_short(&v4_static), "Static");
+    }
+
+    #[test]
+    fn format_unix_utc_renders_expected_calendar_date() {
+        assert_eq!(format_unix_utc(0), "Jan 1, 1970 • 00:00 UTC");
+        assert_eq!(format_unix_utc(1_766_560_000), "Dec 24, 2025 • 07:06 UTC");
     }
 }

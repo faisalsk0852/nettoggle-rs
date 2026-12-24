@@ -157,6 +157,45 @@ pub fn default_snapshot_path() -> Result<PathBuf, SnapshotError> {
         .join("last.json"))
 }
 
+/// Returns the immutable initial backup path placed alongside `last_snapshot_path`.
+pub fn initial_snapshot_path_for(last_snapshot_path: &Path) -> PathBuf {
+    let parent = last_snapshot_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    parent.join("initial.json")
+}
+
+/// Returns the default immutable initial backup path: `%APPDATA%\NetToggle\snapshots\initial.json`.
+pub fn default_initial_snapshot_path() -> Result<PathBuf, SnapshotError> {
+    Ok(initial_snapshot_path_for(&default_snapshot_path()?))
+}
+
+/// Saves `snapshot` to the sibling `initial.json` file **only if it does not already exist**.
+///
+/// Returns `Ok(true)` when a new initial backup was created, or `Ok(false)` when preserved.
+pub fn ensure_initial_snapshot(
+    last_snapshot_path: &Path,
+    snapshot: &Snapshot,
+) -> Result<bool, SnapshotError> {
+    let initial_path = initial_snapshot_path_for(last_snapshot_path);
+    if initial_path.exists() {
+        return Ok(false);
+    }
+    save_snapshot_atomic(&initial_path, snapshot)?;
+    Ok(true)
+}
+
+/// Captures the immutable initial backup (if missing) and updates `last_snapshot_path`.
+pub fn save_mutation_snapshots(
+    last_snapshot_path: &Path,
+    snapshot: &Snapshot,
+) -> Result<bool, SnapshotError> {
+    let created_initial = ensure_initial_snapshot(last_snapshot_path, snapshot)?;
+    save_snapshot_atomic(last_snapshot_path, snapshot)?;
+    Ok(created_initial)
+}
+
 /// Captures a live [`Snapshot`] of all adapters (and ICS state if available) via `backend`.
 pub fn capture_snapshot(
     backend: &dyn NetworkBackend,
@@ -507,6 +546,26 @@ mod tests {
         assert!(leftovers.is_empty());
 
         let _ = fs::remove_dir_all(parent);
+    }
+
+    #[test]
+    fn ensure_initial_snapshot_never_overwrites_existing_backup() {
+        let last_path = temp_snapshot_file("initial_immutable");
+        let initial_path = initial_snapshot_path_for(&last_path);
+        let backend = DryRunBackend::with_mock_adapters();
+        let stock = capture_snapshot(&backend, "original-stock").unwrap();
+        let later = capture_snapshot(&backend, "second-mutation").unwrap();
+
+        assert!(save_mutation_snapshots(&last_path, &stock).unwrap());
+        assert!(!save_mutation_snapshots(&last_path, &later).unwrap());
+
+        assert_eq!(
+            load_snapshot(&initial_path).unwrap().reason,
+            "original-stock"
+        );
+        assert_eq!(load_snapshot(&last_path).unwrap().reason, "second-mutation");
+
+        let _ = fs::remove_dir_all(last_path.parent().unwrap());
     }
 
     #[test]

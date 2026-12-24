@@ -4,14 +4,15 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20(x64)-0078d4?style=flat-square)](#setup-guide-windows-10--11)
 [![Built with Rust](https://img.shields.io/badge/built%20with-Rust-orange?style=flat-square&logo=rust)](Cargo.toml)
-[![Binary Size](https://img.shields.io/badge/binary-~1.7%20MB-0f172a?style=flat-square)](https://github.com/faisalsk0852/nettoggle-rs/releases/tag/v0.1.0)
+[![Binary Size](https://img.shields.io/badge/binary-~1.9%20MB-0f172a?style=flat-square)](https://github.com/faisalsk0852/nettoggle-rs/releases)
 [![Downloads](https://img.shields.io/github/downloads/faisalsk0852/nettoggle-rs/total?style=flat-square&color=64748b)](https://github.com/faisalsk0852/nettoggle-rs/releases)
 
 A lightweight, single-binary Windows utility (**GUI + System Tray + CLI**) written in Rust for inspecting network adapters, switching DNS profiles, managing Internet Connection Sharing (ICS), bouncing wedged adapters, flushing DNS, and monitoring link drops.
 
-- **Single standalone executable (~1.7 MB)** — zero Electron, zero WebView2, zero external assets.
+- **Single standalone executable (~1.9 MB)** — zero Electron, zero WebView2, zero external assets.
 - **Native Windows 10/11 UI** — Common Controls v6, Per-Monitor DPI v2 scaling, embedded icon, and event-driven IP Helper callbacks (`NotifyIpInterfaceChange` / `NotifyUnicastIpAddressChange`) with zero polling CPU usage.
-- **Safe & reversible** — Atomic pre-change snapshots, one-click rollback, active-uplink reset confirmation, partial-failure ICS rollback, and full `--dry-run` support.
+- **Encrypted DNS & Latency Testing (v0.2.0)** — Native Windows 11 **DoH (DNS over HTTPS)** via `DNS_INTERFACE_SETTINGS3`, **DoT (DNS over TLS)** via `netsh dnsclient` on Windows 11 24H2+ / build 26100+ (`Off`, `Auto`, `On (Fallback)`, `Strict`), plus pure-stdlib UDP/53 DNS query latency testing saved per profile.
+- **Safe & reversible** — Atomic pre-change snapshots (`last.json`), an **immutable initial backup (`initial.json`, never overwritten)**, one-click rollback, active-uplink restart confirmation with configurable delay, partial-failure ICS rollback, and full `--dry-run` support.
 - **Least privilege** — Runs inspection, GUI, tray rendering, and link monitoring as a standard user; prompts for UAC elevation (`runas`) only on mutating actions.
 
 ---
@@ -19,12 +20,12 @@ A lightweight, single-binary Windows utility (**GUI + System Tray + CLI**) writt
 ## Screenshots
 
 ### Network Adapters
-Live link status, speed, IPv4/IPv6 addresses, gateways, active DNS servers, DNS mode (`DHCP` vs `Static`), one-click DNS apply, and guarded adapter reset.
+Live link status, speed, IPv4/IPv6 addresses, gateways, active DNS servers, DNS mode (`DHCP` vs `Static`), one-click DNS apply, and guarded **Restart Adapter** (disable → configurable wait → re-enable without clearing profiles or networks).
 
 ![NetToggle RS — Network Adapters](docs/screenshots/adapters.png)
 
-### DNS Profiles (Add / Edit / Remove)
-Manage custom IPv4/IPv6 or DHCP DNS profiles right inside the GUI, with one-click quick-fill buttons for **AdGuard Ads**, **AdGuard Family**, **Cloudflare**, **Quad9**, and **Google**.
+### DNS Profiles (Add / Edit / Remove / DoH / DoT / Latency)
+Manage custom IPv4/IPv6 or DHCP DNS profiles right inside the GUI, configure native Windows 11 **DoH** URLs and Windows 11 24H2+ **DoT** hostnames (`netsh dnsclient`), run UDP/53 **Test Ping** / **Test All Pings** checks, and use one-click quick-fill buttons for **AdGuard Ads**, **AdGuard Family**, **Cloudflare**, **Quad9**, and **Google**.
 
 ![NetToggle RS — DNS Profiles](docs/screenshots/dns-profiles.png)
 
@@ -34,7 +35,7 @@ Pair a public (internet-facing) adapter and private (shared LAN/USB/hotspot) ada
 ![NetToggle RS — Internet Sharing (ICS)](docs/screenshots/ics.png)
 
 ### Snapshots & Settings
-Inspect and restore your last pre-change snapshot, open config or logs, customize link notifications and auto-revert timers, and create a Desktop shortcut in one click.
+Inspect and restore both your last pre-change snapshot (`last.json`) and your immutable first-run backup (`initial.json`), configure the adapter restart wait delay, link notifications, and auto-revert timer, open config or logs, and create a Desktop shortcut in one click.
 
 ![NetToggle RS — Snapshots & Settings](docs/screenshots/settings.png)
 
@@ -72,7 +73,7 @@ The standalone release binary is created at `target\release\nettoggle-rs.exe` (`
 
 **Tray icon controls:**
 - **Left-click** the system tray icon (check the `^` overflow arrow near the clock) to reopen the Dashboard.
-- **Right-click** the tray icon for quick access to **Open NetToggle RS...**, per-adapter DNS pickers, **Reset Adapter**, **Internet Sharing (ICS)**, **Flush DNS Cache**, **Restore Last Snapshot**, **Reload Config**, **Open Config**, **View Logs**, and **Quit**.
+- **Right-click** the tray icon for quick access to **Open NetToggle RS...**, per-adapter DNS pickers, **Restart Adapter**, **Internet Sharing (ICS)**, **Flush DNS Cache**, **Restore Last Snapshot**, **Restore Initial Backup**, **Reload Config**, **Open Config**, **View Logs**, and **Quit**.
 - **Icon colors:** Green = primary link Up · Amber = Up with ICS active · Red = primary link Down · Slate = no non-loopback adapters.
 - Clicking `X` on the Dashboard **hides it to the tray** so link-drop monitoring keeps running. Opening the shortcut while it is already running brings the existing window to the front (single-instance guard).
 
@@ -83,21 +84,26 @@ The standalone release binary is created at `target\release\nettoggle-rs.exe` (`
 #### Add, edit, or remove a custom DNS profile
 1. Open the **DNS Profiles** tab.
 2. Either click a **Quick-fill** button (**AdGuard Ads**, **AdGuard Family**, **Cloudflare**, **Quad9**, **Google**), select an existing row to edit, or click **New / Clear**.
-3. Enter a **Profile Key** (lowercase letters, digits, `-`, or `_`), **Display Name**, **Mode** (`Static` or `DHCP`), and comma-separated **IPv4** / optional **IPv6** servers.
-4. Click **Save Profile** — NetToggle RS validates every address, writes `%APPDATA%\NetToggle\config.toml` atomically, and updates both the **Network Adapters** dropdown and **System Tray** menu immediately.
-5. To switch your live adapter, select it on the **Network Adapters** tab, choose your profile, and click **Apply DNS** (a snapshot is automatically saved first).
+3. Enter a **Profile Key** (lowercase letters, digits, `-`, or `_`), **Display Name**, **Mode** (`Static` or `DHCP`), comma-separated **IPv4** / optional **IPv6** servers, optional Windows 11 **DoH Mode** + **DoH URL** (`https://...`), and optional Windows 11 24H2+ **DoT Mode** + **DoT Host** (e.g., `dns.quad9.net` or `dns.quad9.net:853`).
+4. Click **Save Profile** — NetToggle RS validates every address (and DoH URL / DoT hostname), writes `%APPDATA%\NetToggle\config.toml` atomically, and updates both the **Network Adapters** dropdown and **System Tray** menu immediately.
+5. Click **Test Ping** (or **Test All Pings**) to measure real UDP/53 query RTT on a background thread and persist the latest result in the **Ping** column.
+6. To switch your live adapter, select it on the **Network Adapters** tab, choose your profile, and click **Apply DNS** (an immutable `initial.json` backup is created once before your first change, and `last.json` is saved before each mutation).
 
-#### Restore your previous DNS settings
-- Click **Restore Snapshot** in the top header bar (or **Snapshots & Settings → Restore Last Snapshot**, or right-click the tray icon → **Restore Last Snapshot**).
+> **DoH / DoT build note:** Native DoH uses `DNS_INTERFACE_SETTINGS3` on Windows 11. Native DoT uses `netsh dnsclient` (`dothost=`) and requires **Windows 11 24H2 (build 26100+)** or Windows Server 2025. On older Windows builds without support, `Auto` / `On (Fallback)` fall back with a warning, while `Strict` returns an error instead of leaking plaintext DNS.
+
+#### Restore your previous or original DNS settings
+- **Last snapshot:** Click **Restore Snapshot** in the top header bar, **Snapshots & Settings → Restore Last Snapshot**, or tray menu → **Restore Last Snapshot**.
+- **Initial backup (never overwritten):** Click **Snapshots & Settings → Restore Initial Backup** (or tray menu → **Restore Initial Backup**).
 
 #### Toggle Internet Connection Sharing (ICS)
 1. Ensure you have **two distinct adapters** (e.g., Wi-Fi + USB Ethernet) and the Windows `SharedAccess` service is enabled.
 2. Open the **Internet Sharing (ICS)** tab, choose **Public Adapter** (internet source) and **Private Adapter** (share target), and click **Enable Sharing**.
 3. Click **Disable ICS** to clear sharing cleanly from all adapters.
 
-#### Reset a wedged adapter
-1. Select the adapter on the **Network Adapters** tab and click **Reset Adapter**.
-2. If the adapter carries the active default route, NetToggle RS asks for confirmation first and monitors link recovery up to the configured **Auto-revert timeout** (default `15` seconds).
+#### Restart a wedged adapter
+1. Select the adapter on the **Network Adapters** tab and click **Restart Adapter** (this performs a disable → wait → re-enable bounce, *not* Windows Network Reset — it does not clear saved profiles or unmanaged networks).
+2. Configure the wait delay (**Restart wait delay**, default `800` ms, range `100–30000` ms) in **Snapshots & Settings**.
+3. If the adapter carries the active default route, NetToggle RS asks for confirmation first and monitors link recovery up to the configured **Auto-revert timeout** (default `15` seconds).
 
 ---
 
@@ -108,6 +114,7 @@ Profiles and preferences are stored in `%APPDATA%\NetToggle\config.toml` (templa
 ```toml
 [general]
 debounce_ms = 350
+restart_wait_ms = 800
 reset_revert_timeout_secs = 15
 confirm_active_uplink_reset = true
 notify_on_link_drop = true
@@ -120,6 +127,10 @@ display_name = "AdGuard DNS (Ad-Blocker)"
 mode = "static"
 ipv4 = ["94.140.14.14", "94.140.15.15"]
 ipv6 = ["2a10:50c0::ad1:ff", "2a10:50c0::ad2:ff"]
+doh_mode = "auto_fallback"
+doh_template = "https://dns.adguard-dns.com/dns-query"
+dot_mode = "off"
+dot_host = "dns.adguard-dns.com"
 ```
 
 You can edit this file directly (click **Open Config File**, then **Reload Config** in the tray menu) or manage everything from the GUI.
@@ -134,11 +145,15 @@ When invoked from PowerShell or Command Prompt with flags, NetToggle RS attaches
 .\nettoggle-rs.exe --status                         # Formatted adapter, DNS, and ICS table
 .\nettoggle-rs.exe --status --json                  # JSON output (add --all for loopback)
 .\nettoggle-rs.exe --watch                          # Debounced live link/IP change stream
+.\nettoggle-rs.exe --test-dns                        # Measure UDP/53 RTT for all static profiles
+.\nettoggle-rs.exe --test-dns adguard                # Measure UDP/53 RTT for one profile
 .\nettoggle-rs.exe --dry-run --apply-dns Ethernet cloudflare
 .\nettoggle-rs.exe --dry-run --ics-disable
-.\nettoggle-rs.exe --dry-run --reset-adapter Ethernet
+.\nettoggle-rs.exe --dry-run --restart-adapter Ethernet   # (--reset-adapter also works as alias)
 .\nettoggle-rs.exe --restore-snapshot
+.\nettoggle-rs.exe --restore-initial                 # Restore immutable initial.json backup
 .\nettoggle-rs.exe --flush-dns
+.\nettoggle-rs.exe --check-update                    # Check GitHub Releases for updates
 .\nettoggle-rs.exe --minimized                      # Start hidden in the system tray
 ```
 
@@ -160,14 +175,16 @@ src/
   main.rs       # CLI flags, AttachConsole fallback, single-instance guard, GUI/tray launch
   lib.rs        # Module exports
   traits.rs     # Pure domain types, NetworkBackend trait, DryRunBackend, EventDebouncer
-  config.rs     # Pure TOML loader, validator, atomic saver, profile upsert/remove
-  snapshot.rs   # Pure pre-change snapshots, atomic persistence, diffing, rollback planner
+  config.rs     # Pure TOML loader, validator, atomic saver, DoH/latency persistence
+  snapshot.rs   # Pure pre-change snapshots, immutable initial backup, diffing, rollback planner
+  dns_ping.rs   # Pure-stdlib RFC 1035 UDP/53 DNS query latency tester
   adapters.rs   # IP Helper enumeration + NotifyIpInterfaceChange / Unicast listeners
-  dns.rs        # Get/SetInterfaceDnsSettings (RAII cleanup) + dynamic DnsFlushResolverCache
+  dns.rs        # Get/SetInterfaceDnsSettings (v1 + v3 DoH), netsh dnsclient DoT (24H2+), flush
   ics.rs        # COM INetSharingManager isolated on a dedicated MTA worker thread
   system.rs     # SetupAPI adapter bounce recovery, UAC elevation, single-instance & shortcut helpers
-  gui.rs        # Native Win32 Common Controls v6 tabbed dashboard GUI
+  gui.rs        # Native Win32 double-buffered modern dashboard GUI
   tray.rs       # Tray icon, dynamic menu, worker dispatch, and balloon notifications
+  updater.rs    # WinHTTP GitHub Releases checker with pure-Rust SHA-256 self-update
 ```
 
 ## License

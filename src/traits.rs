@@ -230,6 +230,130 @@ pub enum DnsConfig {
     },
 }
 
+/// DNS-over-HTTPS (DoH) encryption mode for a static DNS profile or adapter.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DohMode {
+    /// Plain UDP/TCP DNS (no DoH encryption).
+    #[default]
+    Off,
+    /// Enable Windows automatic DoH template discovery for known servers.
+    Auto,
+    /// Encrypt with the configured HTTPS template and allow UDP fallback.
+    AutoFallback,
+    /// Enforce encrypted DoH only (do not fall back to plaintext UDP).
+    Strict,
+}
+
+impl DohMode {
+    /// Returns a concise user-facing label for GUI tables and dropdowns.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Auto => "Auto",
+            Self::AutoFallback => "On (Fallback)",
+            Self::Strict => "Strict",
+        }
+    }
+
+    /// Parses a DoH mode from config/CLI/GUI strings.
+    pub fn parse_str(input: &str) -> Option<Self> {
+        match input.trim().to_ascii_lowercase().as_str() {
+            "" | "off" | "none" | "disabled" => Some(Self::Off),
+            "auto" => Some(Self::Auto),
+            "auto_fallback" | "fallback" | "on_fallback" | "on (fallback)" => {
+                Some(Self::AutoFallback)
+            }
+            "strict" | "on" | "enabled" => Some(Self::Strict),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when this mode expects an explicit `https://` DoH template URL.
+    pub const fn requires_template(self) -> bool {
+        matches!(self, Self::AutoFallback | Self::Strict)
+    }
+}
+
+impl fmt::Display for DohMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// Optional Windows 11 native DoH settings paired with a DNS profile or adapter.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DohSettings {
+    /// Selected DoH mode.
+    #[serde(default)]
+    pub mode: DohMode,
+    /// HTTPS DoH template URL (e.g. `https://cloudflare-dns.com/dns-query`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
+}
+
+/// DNS-over-TLS (DoT, port 853) encryption mode for Windows 11 24H2+ (`netsh dnsclient`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DotMode {
+    /// Do not configure DoT encryption.
+    #[default]
+    Off,
+    /// Enable automatic DoT upgrade (falls back if OS build lacks DoT support).
+    Auto,
+    /// Encrypt via DoT with `dothost` and allow UDP fallback.
+    AutoFallback,
+    /// Enforce strict DoT only (`udpfallback=no`); fails if OS lacks DoT support.
+    Strict,
+}
+
+impl DotMode {
+    /// Returns a concise user-facing label for GUI tables and dropdowns.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Auto => "Auto",
+            Self::AutoFallback => "On (Fallback)",
+            Self::Strict => "Strict",
+        }
+    }
+
+    /// Parses a DoT mode from config/CLI/GUI strings.
+    pub fn parse_str(input: &str) -> Option<Self> {
+        match input.trim().to_ascii_lowercase().as_str() {
+            "" | "off" | "none" | "disabled" => Some(Self::Off),
+            "auto" => Some(Self::Auto),
+            "auto_fallback" | "fallback" | "on_fallback" | "on (fallback)" => {
+                Some(Self::AutoFallback)
+            }
+            "strict" | "on" | "enabled" => Some(Self::Strict),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when this mode expects an explicit DoT hostname (`dns.example:853`).
+    pub const fn requires_host(self) -> bool {
+        matches!(self, Self::AutoFallback | Self::Strict)
+    }
+}
+
+impl fmt::Display for DotMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// Optional Windows 11 24H2+ native DoT settings paired with a DNS profile or adapter.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DotSettings {
+    /// Selected DoT mode.
+    #[serde(default)]
+    pub mode: DotMode,
+    /// DoT hostname (and optional `:port`, defaulting to `:853`), e.g. `one.one.one.one`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+}
+
 /// Named DNS profile selected via CLI or system tray menu.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DnsProfile {
@@ -237,6 +361,12 @@ pub struct DnsProfile {
     pub name: String,
     /// DNS mode and server lists to apply.
     pub config: DnsConfig,
+    /// Optional DoH encryption settings applied on Windows 11+.
+    #[serde(default)]
+    pub doh: DohSettings,
+    /// Optional DoT encryption settings applied via `netsh dnsclient` on Windows 11 24H2+.
+    #[serde(default)]
+    pub dot: DotSettings,
 }
 
 /// Per-address-family DNS configuration state read from or written to Windows.
@@ -261,11 +391,41 @@ pub struct AdapterDnsConfig {
     pub ipv4: DnsFamilyConfig<Ipv4Addr>,
     /// IPv6 DNS settings.
     pub ipv6: DnsFamilyConfig<Ipv6Addr>,
+    /// Optional DoH encryption state (defaults to `Off` for backward compatibility).
+    #[serde(default)]
+    pub doh: DohSettings,
+    /// Optional DoT encryption state (defaults to `Off` for backward compatibility).
+    #[serde(default)]
+    pub dot: DotSettings,
 }
 
 impl AdapterDnsConfig {
     /// Builds an [`AdapterDnsConfig`] from a high-level [`DnsConfig`] profile.
     pub fn from_profile_config(config: &DnsConfig, ipv6_available: bool) -> Self {
+        Self::from_profile_with_encryption(
+            config,
+            ipv6_available,
+            &DohSettings::default(),
+            &DotSettings::default(),
+        )
+    }
+
+    /// Builds an [`AdapterDnsConfig`] from a [`DnsConfig`] and optional [`DohSettings`].
+    pub fn from_profile_with_doh(
+        config: &DnsConfig,
+        ipv6_available: bool,
+        doh: &DohSettings,
+    ) -> Self {
+        Self::from_profile_with_encryption(config, ipv6_available, doh, &DotSettings::default())
+    }
+
+    /// Builds an [`AdapterDnsConfig`] with optional DoH and DoT encryption settings.
+    pub fn from_profile_with_encryption(
+        config: &DnsConfig,
+        ipv6_available: bool,
+        doh: &DohSettings,
+        dot: &DotSettings,
+    ) -> Self {
         match config {
             DnsConfig::Dhcp => Self {
                 ipv4: DnsFamilyConfig::Dhcp,
@@ -274,6 +434,8 @@ impl AdapterDnsConfig {
                 } else {
                     DnsFamilyConfig::Unavailable
                 },
+                doh: DohSettings::default(),
+                dot: DotSettings::default(),
             },
             DnsConfig::Static { ipv4, ipv6 } => Self {
                 ipv4: if ipv4.is_empty() {
@@ -294,6 +456,8 @@ impl AdapterDnsConfig {
                         servers: ipv6.clone(),
                     }
                 },
+                doh: doh.clone(),
+                dot: dot.clone(),
             },
         }
     }
@@ -605,10 +769,12 @@ pub trait NetworkBackend: Send + Sync {
     /// Disables ICS on all shared adapters.
     fn disable_ics(&self) -> Result<(), BackendError>;
 
-    /// Disables and re-enables `adapter`, optionally arming an auto-revert timeout.
+    /// Disables and re-enables `adapter`, waiting `restart_wait_ms` milliseconds between
+    /// disable and enable, and optionally arming an auto-revert timeout.
     fn reset_adapter(
         &self,
         adapter: &AdapterId,
+        restart_wait_ms: u64,
         revert_timeout_secs: Option<u64>,
     ) -> Result<(), BackendError>;
 }
@@ -659,6 +825,8 @@ pub enum PlannedAction {
         adapter: AdapterId,
         /// `true` if the adapter carries an active default route.
         carries_default_route: bool,
+        /// Delay between disable and re-enable in milliseconds.
+        restart_wait_ms: u64,
         /// Optional auto-revert timeout in seconds.
         revert_timeout_secs: Option<u64>,
     },
@@ -838,7 +1006,12 @@ impl NetworkBackend for DryRunBackend {
                 servers: ipv6_servers,
             }
         };
-        Ok(AdapterDnsConfig { ipv4, ipv6 })
+        Ok(AdapterDnsConfig {
+            ipv4,
+            ipv6,
+            doh: DohSettings::default(),
+            dot: DotSettings::default(),
+        })
     }
 
     fn apply_adapter_dns_config(
@@ -951,6 +1124,7 @@ impl NetworkBackend for DryRunBackend {
     fn reset_adapter(
         &self,
         adapter: &AdapterId,
+        restart_wait_ms: u64,
         revert_timeout_secs: Option<u64>,
     ) -> Result<(), BackendError> {
         let info = self.find_by_id(adapter)?;
@@ -959,6 +1133,7 @@ impl NetworkBackend for DryRunBackend {
                 adapter = %info.friendly_name,
                 luid = format_args!("{:#018x}", info.id.luid),
                 guid = %info.id.guid,
+                restart_wait_ms,
                 revert_timeout_secs = ?revert_timeout_secs,
                 "dry-run: target adapter carries the active default route; confirmation and auto-revert recommended"
             );
@@ -970,12 +1145,14 @@ impl NetworkBackend for DryRunBackend {
             previous_status = %info.status,
             target_status = "Down -> Up",
             carries_default_route = info.has_default_route,
+            restart_wait_ms,
             revert_timeout_secs = ?revert_timeout_secs,
-            "dry-run: would bounce adapter"
+            "dry-run: would restart adapter"
         );
         self.record(PlannedAction::ResetAdapter {
             adapter: info.id.clone(),
             carries_default_route: info.has_default_route,
+            restart_wait_ms,
             revert_timeout_secs,
         });
         Ok(())
@@ -1398,12 +1575,14 @@ mod tests {
                 ipv4: vec![Ipv4Addr::new(1, 1, 1, 1)],
                 ipv6: Vec::new(),
             },
+            doh: DohSettings::default(),
+            dot: DotSettings::default(),
         };
         backend.apply_dns(eth, &profile).unwrap();
         backend.flush_dns().unwrap();
         backend.enable_ics(eth, usb).unwrap();
         backend.disable_ics().unwrap();
-        backend.reset_adapter(eth, Some(15)).unwrap();
+        backend.reset_adapter(eth, 800, Some(15)).unwrap();
 
         let actions = backend.recorded_actions();
         assert_eq!(actions.len(), 5);

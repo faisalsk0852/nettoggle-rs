@@ -38,8 +38,6 @@ use crate::traits::{AdapterId, BackendError, normalize_guid};
 
 /// Maximum network PnP device entries scanned in `GUID_DEVCLASS_NET`.
 const MAX_NET_DEVICES: u32 = 1024;
-/// Delay between disabling and re-enabling a network adapter during a bounce.
-const ADAPTER_BOUNCE_PAUSE: Duration = Duration::from_millis(800);
 /// Maximum retries when attempting to re-enable an adapter after disabling it.
 const ENABLE_RETRY_ATTEMPTS: u32 = 3;
 /// Short pause between re-enable retry attempts.
@@ -374,11 +372,13 @@ pub fn open_path_with_shell(path: &Path) -> Result<(), BackendError> {
 
 /// Disables and re-enables a single adapter matched strictly by GUID via SetupAPI.
 ///
-/// When `revert_timeout_secs` is `Some(secs)` and the adapter carried the active default
+/// Waits `restart_wait_ms` milliseconds between disable and enable. When
+/// `revert_timeout_secs` is `Some(secs)` and the adapter carried the active default
 /// route, monitors link recovery event-driven via [`LinkChangeMonitor`] and issues a
 /// recovery re-enable if the interface does not return `Up` before the timeout expires.
 pub fn bounce_adapter_with_recovery(
     adapter: &AdapterId,
+    restart_wait_ms: u64,
     revert_timeout_secs: Option<u64>,
 ) -> Result<(), BackendError> {
     let target_guid = normalize_guid(&adapter.guid)?;
@@ -412,11 +412,12 @@ pub fn bounce_adapter_with_recovery(
         luid = format_args!("{:#018x}", adapter.luid),
         guid = %target_guid,
         carries_default_route = was_default_route,
+        restart_wait_ms,
         "disabling network adapter via SetupAPI"
     );
     set_adapter_enabled_by_guid(&target_guid, false)?;
 
-    thread::sleep(ADAPTER_BOUNCE_PAUSE);
+    thread::sleep(Duration::from_millis(restart_wait_ms));
 
     let mut last_enable_err = None;
     for attempt in 1..=ENABLE_RETRY_ATTEMPTS {

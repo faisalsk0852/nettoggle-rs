@@ -9,14 +9,18 @@
 # Recommended range: 250-500 ms.
 debounce_ms = 350
 
+# Wait delay (milliseconds) between disabling and re-enabling an adapter
+# during Restart Adapter. Valid range: 100-30000 ms.
+restart_wait_ms = 800
+
 # Optional auto-revert timeout (seconds) when bouncing the active uplink adapter.
 # Set to 0 to disable auto-revert.
 reset_revert_timeout_secs = 15
 
-# Warn before resetting the adapter carrying the active default route.
+# Warn before restarting the adapter carrying the active default route.
 confirm_active_uplink_reset = true
 
-# Desktop notification toggles (used by the system tray in Phase 4).
+# Desktop notification toggles (used by the system tray).
 notify_on_link_drop = true
 notify_on_link_up = false
 
@@ -25,12 +29,22 @@ log_level = "info"
 
 # Optional override path for pre-mutation state snapshots.
 # Leave empty to use %APPDATA%\NetToggle\snapshots\last.json
+# An immutable initial backup is also created once at initial.json beside it.
 snapshot_path = ""
 
 # ---------------------------------------------------------------------------
 # DNS Profiles
 # ---------------------------------------------------------------------------
 # Each profile defines `mode = "dhcp"` or `mode = "static"` with IPv4/IPv6 lists.
+# Optional DoH (DNS over HTTPS, Windows 11):
+#   doh_mode = "off" | "auto" | "auto_fallback" | "strict"
+#   doh_template = "https://dns.example/dns-query"
+# Optional DoT (DNS over TLS, Windows 11 24H2+ / build 26100+ via netsh dnsclient):
+#   dot_mode = "off" | "auto" | "auto_fallback" | "strict"
+#   dot_host = "dns.example" # or "dns.example:853"
+# Optional last measured UDP/53 RTT (written automatically by latency tests):
+#   last_latency_ms = 12
+#   last_latency_tested_unix = 1766560000
 # If an adapter lacks IPv6, IPv4 servers are still applied with a warning.
 
 [profiles.dhcp]
@@ -42,18 +56,30 @@ display_name = "Cloudflare (1.1.1.1)"
 mode = "static"
 ipv4 = ["1.1.1.1", "1.0.0.1"]
 ipv6 = ["2606:4700:4700::1111", "2606:4700:4700::1001"]
+doh_mode = "off"
+doh_template = "https://cloudflare-dns.com/dns-query"
+dot_mode = "off"
+dot_host = "one.one.one.one"
 
 [profiles.quad9]
 display_name = "Quad9 Filtered (9.9.9.9)"
 mode = "static"
 ipv4 = ["9.9.9.9", "149.112.112.112"]
 ipv6 = ["2620:fe::fe", "2620:fe::9"]
+doh_mode = "off"
+doh_template = "https://dns.quad9.net/dns-query"
+dot_mode = "off"
+dot_host = "dns.quad9.net"
 
 [profiles.google]
 display_name = "Google Public DNS (8.8.8.8)"
 mode = "static"
 ipv4 = ["8.8.8.8", "8.8.4.4"]
 ipv6 = ["2001:4860:4860::8888", "2001:4860:4860::8844"]
+doh_mode = "off"
+doh_template = "https://dns.google/dns-query"
+dot_mode = "off"
+dot_host = "dns.google"
 
 [profiles.local-pihole]
 display_name = "Local Pi-hole / Router"

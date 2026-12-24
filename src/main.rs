@@ -14,10 +14,11 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use nettoggle_rs::adapters::{DEFAULT_EVENT_CHANNEL_CAPACITY, LinkChangeMonitor};
 use nettoggle_rs::config::{AppConfig, default_config_path};
+use nettoggle_rs::dns_ping::{DEFAULT_DNS_PING_TIMEOUT, test_profile_latency};
 use nettoggle_rs::ics::Win32NetworkBackend;
 use nettoggle_rs::snapshot::{
-    capture_for_adapters, capture_snapshot, default_snapshot_path, diff_snapshots, load_snapshot,
-    restore_dns_snapshot, save_snapshot_atomic,
+    capture_for_adapters, capture_snapshot, default_snapshot_path, diff_snapshots,
+    initial_snapshot_path_for, load_snapshot, restore_dns_snapshot, save_mutation_snapshots,
 };
 use nettoggle_rs::traits::{
     DnsFamilyConfig, DryRunBackend, EventDebouncer, IcsRole, NetworkBackend, find_adapter,
@@ -77,6 +78,14 @@ struct Cli {
     #[arg(long, num_args = 0..=1, default_missing_value = "", value_name = "PATH")]
     restore_snapshot: Option<String>,
 
+    /// Restore DNS settings from the immutable initial backup snapshot (`initial.json`).
+    #[arg(long)]
+    restore_initial: bool,
+
+    /// Test UDP/53 DNS query latency for one profile key, or all static profiles if omitted.
+    #[arg(long, num_args = 0..=1, default_missing_value = "", value_name = "PROFILE")]
+    test_dns: Option<String>,
+
     /// Enable ICS sharing: `--ics-enable <PUBLIC_ADAPTER> <PRIVATE_ADAPTER>`.
     #[arg(long, num_args = 2, value_names = ["PUBLIC_ADAPTER", "PRIVATE_ADAPTER"])]
     ics_enable: Option<Vec<String>>,
@@ -85,8 +94,8 @@ struct Cli {
     #[arg(long)]
     ics_disable: bool,
 
-    /// Reset (disable/enable bounce) a single network adapter.
-    #[arg(long, value_name = "ADAPTER")]
+    /// Restart (disable -> wait -> re-enable) a single network adapter without wiping profiles.
+    #[arg(long, alias = "restart-adapter", value_name = "ADAPTER")]
     reset_adapter: Option<String>,
 
     /// Confirm resetting an adapter that carries the active default route.
@@ -97,19 +106,34 @@ struct Cli {
     #[arg(long)]
     flush_dns: bool,
 
+    /// Check GitHub Releases for a newer version of NetToggle RS.
+    #[arg(long)]
+    check_update: bool,
+
     /// Log level filter (`error`, `warn`, `info`, `debug`, `trace`; overrides config).
     #[arg(long)]
     log_level: Option<String>,
 }
 
 fn main() -> Result<()> {
+    nettoggle_rs::updater::cleanup_old_binary();
+
     // Attach to caller's console only when invoked with CLI flags so double-clicking
     // the app shows zero console window.
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let wants_console = raw_args.iter().any(|arg| {
         matches!(
             arg.as_str(),
-            "--status" | "--json" | "--watch" | "--dry-run" | "--help" | "-h" | "--version" | "-V"
+            "--status"
+                | "--json"
+                | "--watch"
+                | "--dry-run"
+                | "--test-dns"
+                | "--check-update"
+                | "--help"
+                | "-h"
+                | "--version"
+                | "-V"
         )
     });
     if wants_console {
@@ -129,10 +153,29 @@ fn main() -> Result<()> {
         return run_watch(Duration::from_millis(debounce_ms));
     }
 
+    if cli.check_update {
+        let current = env!("CARGO_PKG_VERSION");
+        match nettoggle_rs::updater::check_for_update(current) {
+            Ok(nettoggle_rs::updater::UpdateCheckResult::UpToDate { current, latest }) => {
+                println!("NetToggle RS is up to date (current v{current}, latest v{latest}).");
+            }
+            Ok(nettoggle_rs::updater::UpdateCheckResult::Available(info)) => {
+                println!(
+                    "Update available: v{} (current v{current}) — {}",
+                    info.version, info.html_url
+                );
+            }
+            Err(err) => anyhow::bail!("update check failed: {err}"),
+        }
+        return Ok(());
+    }
+
     let snapshot_path = resolve_snapshot_path(&cli, &config)?;
     let has_explicit_cli_action = cli.status
         || cli.apply_dns.is_some()
         || cli.restore_snapshot.is_some()
+        || cli.restore_initial
+        || cli.test_dns.is_some()
         || cli.ics_enable.is_some()
         || cli.ics_disable
         || cli.reset_adapter.is_some()
@@ -251,14 +294,16 @@ fn execute_cli(
                 snapshot_path = %snapshot_path.display(),
                 adapter = %adapter.friendly_name,
                 profile = %profile.name,
-                "dry-run: would save pre-change snapshot atomically before applying DNS"
+                "dry-run: would ensure immutable initial backup and save pre-change snapshot before applying DNS"
             );
         } else {
-            save_snapshot_atomic(snapshot_path, &snap).with_context(|| {
-                format!("failed to save snapshot to `{}`", snapshot_path.display())
-            })?;
+            let created_initial =
+                save_mutation_snapshots(snapshot_path, &snap).with_context(|| {
+                    format!("failed to save snapshot to `{}`", snapshot_path.display())
+                })?;
             tracing::info!(
                 snapshot_path = %snapshot_path.display(),
+                created_initial,
                 "saved pre-change DNS snapshot"
             );
         }
@@ -291,6 +336,37 @@ fn execute_cli(
         );
     }
 
+    if cli.restore_initial {
+        executed_any = true;
+        let path = initial_snapshot_path_for(snapshot_path);
+        let target_snapshot = load_snapshot(&path)
+            .with_context(|| format!("failed to load initial backup `{}`", path.display()))?;
+        let restored = restore_dns_snapshot(backend, &target_snapshot)?;
+        tracing::info!(
+            initial_snapshot = %path.display(),
+            restored_adapters = restored,
+            "initial backup restore completed"
+        );
+    }
+
+    if let Some(target_profile) = &cli.test_dns {
+        executed_any = true;
+        let mut lines = Vec::new();
+        let keys: Vec<String> = if target_profile.trim().is_empty() {
+            config.profiles.keys().cloned().collect()
+        } else {
+            vec![target_profile.trim().to_ascii_lowercase()]
+        };
+        for key in keys {
+            let profile = config
+                .get_profile(&key)
+                .with_context(|| format!("failed to resolve DNS profile `{key}`"))?;
+            let result = test_profile_latency(&profile.config, DEFAULT_DNS_PING_TIMEOUT);
+            lines.push(format!("{key}: {}", result.detail));
+        }
+        status_output = Some(lines.join("\n"));
+    }
+
     if let Some(args) = &cli.ics_enable {
         executed_any = true;
         let (pub_sel, priv_sel) = pair_args(args, "ics-enable")?;
@@ -302,11 +378,11 @@ fn execute_cli(
                 snapshot_path = %snapshot_path.display(),
                 public_adapter = %public.friendly_name,
                 private_adapter = %private.friendly_name,
-                "dry-run: would save pre-change snapshot atomically before enabling ICS"
+                "dry-run: would ensure initial backup and save snapshot before enabling ICS"
             );
         } else {
             let snap = capture_snapshot(backend, "ics-enable")?;
-            save_snapshot_atomic(snapshot_path, &snap).with_context(|| {
+            let _ = save_mutation_snapshots(snapshot_path, &snap).with_context(|| {
                 format!("failed to save snapshot to `{}`", snapshot_path.display())
             })?;
         }
@@ -318,11 +394,11 @@ fn execute_cli(
         if is_dry_run {
             tracing::info!(
                 snapshot_path = %snapshot_path.display(),
-                "dry-run: would save pre-change snapshot atomically before disabling ICS"
+                "dry-run: would ensure initial backup and save snapshot before disabling ICS"
             );
         } else {
             let snap = capture_snapshot(backend, "ics-disable")?;
-            save_snapshot_atomic(snapshot_path, &snap).with_context(|| {
+            let _ = save_mutation_snapshots(snapshot_path, &snap).with_context(|| {
                 format!("failed to save snapshot to `{}`", snapshot_path.display())
             })?;
         }
@@ -348,7 +424,7 @@ fn execute_cli(
             0 => None,
             secs => Some(secs),
         };
-        backend.reset_adapter(&adapter.id, timeout)?;
+        backend.reset_adapter(&adapter.id, config.general.restart_wait_ms, timeout)?;
     }
 
     if cli.flush_dns {
@@ -592,7 +668,7 @@ ipv6 = []
         // Save a snapshot first, then replay it via `--restore-snapshot` against DryRunBackend.
         let backend = DryRunBackend::with_mock_adapters();
         let snap = capture_snapshot(&backend, "pre-change").unwrap();
-        save_snapshot_atomic(&snap_path, &snap).unwrap();
+        let _ = save_mutation_snapshots(&snap_path, &snap).unwrap();
 
         let apply_cli = Cli::try_parse_from([
             "nettoggle-rs",
@@ -663,5 +739,51 @@ ipv6 = []
         )
         .unwrap();
         assert_eq!(backend.recorded_actions().len(), 1);
+    }
+
+    #[test]
+    fn cli_restart_alias_restore_initial_and_test_dns_parse_and_route() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("nettoggle_cli_v02_{nanos}"));
+        let snap_path = dir.join("last.json");
+
+        let backend = DryRunBackend::with_mock_adapters();
+        let snap = capture_snapshot(&backend, "initial-seed").unwrap();
+        let created = save_mutation_snapshots(&snap_path, &snap).unwrap();
+        assert!(created);
+
+        let cli = Cli::try_parse_from([
+            "nettoggle-rs",
+            "--dry-run",
+            "--restart-adapter",
+            "11111111-2222-3333-4444-555555555552",
+            "--restore-initial",
+        ])
+        .unwrap();
+        let _ = execute_cli(&cli, &AppConfig::default(), &backend, &snap_path, true).unwrap();
+
+        let actions = backend.recorded_actions();
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            PlannedAction::ResetAdapter {
+                restart_wait_ms: 800,
+                ..
+            }
+        )));
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, PlannedAction::ApplyDnsConfig { .. }))
+        );
+
+        let test_all = Cli::try_parse_from(["nettoggle-rs", "--test-dns"]).unwrap();
+        assert_eq!(test_all.test_dns.as_deref(), Some(""));
+        let test_one = Cli::try_parse_from(["nettoggle-rs", "--test-dns", "cloudflare"]).unwrap();
+        assert_eq!(test_one.test_dns.as_deref(), Some("cloudflare"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

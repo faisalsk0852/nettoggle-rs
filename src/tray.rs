@@ -32,12 +32,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{GUID, PCWSTR};
 
 use crate::adapters::{DEFAULT_EVENT_CHANNEL_CAPACITY, LinkChangeMonitor, str_to_utf16_nul};
-use crate::config::{AppConfig, MAX_DEBOUNCE_MS, MIN_DEBOUNCE_MS, default_config_path};
+use crate::config::{
+    AppConfig, MAX_DEBOUNCE_MS, MAX_RESTART_WAIT_MS, MIN_DEBOUNCE_MS, MIN_RESTART_WAIT_MS,
+    default_config_path,
+};
+use crate::dns_ping::{DEFAULT_DNS_PING_TIMEOUT, test_profile_latency};
 use crate::gui::{DashboardState, DashboardWindow, GuiCommand, GuiCommandQueue, WM_GUI_COMMAND};
 use crate::ics::Win32NetworkBackend;
 use crate::snapshot::{
-    capture_for_adapters, capture_snapshot, load_snapshot, restore_dns_snapshot,
-    save_snapshot_atomic,
+    capture_for_adapters, capture_snapshot, initial_snapshot_path_for, load_snapshot,
+    restore_dns_snapshot, save_mutation_snapshots,
 };
 use crate::system::{
     TRAY_MESSAGE_WINDOW_CLASS, WM_SHOW_DASHBOARD, create_desktop_shortcut, is_process_elevated,
@@ -46,6 +50,9 @@ use crate::system::{
 use crate::traits::{
     AdapterDnsConfig, AdapterInfo, BackendError, DnsFamilyConfig, EventDebouncer, IcsState,
     NetworkBackend, OperationalStatus, format_link_speed, select_primary_adapter,
+};
+use crate::updater::{
+    ReleaseInfo, UpdateCheckResult, UpdateUiState, check_for_update, download_and_install_update,
 };
 
 /// Stable GUID used to target balloon notifications directly at our tray icon via `NIF_GUID`.
@@ -89,10 +96,14 @@ pub enum TrayAction {
     FlushDns,
     /// Restore DNS settings from the last saved snapshot.
     RestoreSnapshot,
+    /// Restore DNS settings from the immutable initial backup snapshot.
+    RestoreInitialSnapshot,
     /// Open `config.toml` in the user's default editor.
     OpenConfig,
     /// Open the log directory in Explorer/default viewer.
     ViewLogs,
+    /// Check GitHub Releases for a newer version.
+    CheckForUpdates,
     /// Exit the tray utility cleanly.
     Quit,
 }
@@ -126,6 +137,22 @@ struct WorkerResult {
     level: BalloonLevel,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct LatencyUpdate {
+    key: String,
+    latency_ms: Option<u32>,
+    tested_unix: u64,
+}
+
+#[derive(Debug)]
+enum UpdateEvent {
+    Checked(Result<UpdateCheckResult, String>),
+    Installed {
+        release: ReleaseInfo,
+        result: Result<String, String>,
+    },
+}
+
 #[derive(Clone, Copy, Debug)]
 struct NotifyHwnd(isize);
 
@@ -143,6 +170,8 @@ impl NotifyHwnd {
 struct SharedQueues {
     menu_ids: Mutex<VecDeque<String>>,
     worker_results: Mutex<VecDeque<WorkerResult>>,
+    latency_updates: Mutex<VecDeque<Vec<LatencyUpdate>>>,
+    update_events: Mutex<VecDeque<UpdateEvent>>,
 }
 
 impl SharedQueues {
@@ -150,6 +179,8 @@ impl SharedQueues {
         Self {
             menu_ids: Mutex::new(VecDeque::new()),
             worker_results: Mutex::new(VecDeque::new()),
+            latency_updates: Mutex::new(VecDeque::new()),
+            update_events: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -174,6 +205,38 @@ impl SharedQueues {
     fn drain_worker_results(&self) -> Vec<WorkerResult> {
         let mut q = self
             .worker_results
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        q.drain(..).collect()
+    }
+
+    fn push_latency_updates(&self, updates: Vec<LatencyUpdate>) {
+        let mut q = self
+            .latency_updates
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        q.push_back(updates);
+    }
+
+    fn drain_latency_updates(&self) -> Vec<Vec<LatencyUpdate>> {
+        let mut q = self
+            .latency_updates
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        q.drain(..).collect()
+    }
+
+    fn push_update_event(&self, event: UpdateEvent) {
+        let mut q = self
+            .update_events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        q.push_back(event);
+    }
+
+    fn drain_update_events(&self) -> Vec<UpdateEvent> {
+        let mut q = self
+            .update_events
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         q.drain(..).collect()
@@ -212,8 +275,10 @@ pub fn encode_action_id(action: &TrayAction) -> String {
         TrayAction::DisableIcs => "ics_disable".to_owned(),
         TrayAction::FlushDns => "flush_dns".to_owned(),
         TrayAction::RestoreSnapshot => "restore_snapshot".to_owned(),
+        TrayAction::RestoreInitialSnapshot => "restore_initial".to_owned(),
         TrayAction::OpenConfig => "open_config".to_owned(),
         TrayAction::ViewLogs => "view_logs".to_owned(),
+        TrayAction::CheckForUpdates => "check_updates".to_owned(),
         TrayAction::Quit => "quit".to_owned(),
     }
 }
@@ -238,8 +303,10 @@ pub fn decode_action_id(id: &str) -> Option<TrayAction> {
         "ics_disable" => Some(TrayAction::DisableIcs),
         "flush_dns" => Some(TrayAction::FlushDns),
         "restore_snapshot" => Some(TrayAction::RestoreSnapshot),
+        "restore_initial" => Some(TrayAction::RestoreInitialSnapshot),
         "open_config" => Some(TrayAction::OpenConfig),
         "view_logs" => Some(TrayAction::ViewLogs),
+        "check_updates" => Some(TrayAction::CheckForUpdates),
         "quit" => Some(TrayAction::Quit),
         _ => None,
     }
@@ -328,6 +395,7 @@ pub fn run_tray(config: AppConfig, snapshot_path: PathBuf, show_dashboard: bool)
     let initial_dns = fetch_dns_configs(backend.as_ref(), &initial_adapters);
     let initial_ics = backend.get_ics_state().unwrap_or_default();
     let last_snapshot = load_snapshot(&snapshot_path).ok();
+    let initial_snapshot = load_snapshot(&initial_snapshot_path_for(&snapshot_path)).ok();
 
     let (icon, tooltip, menu) =
         build_tray_visuals(&config, &initial_adapters, &initial_dns, &initial_ics)?;
@@ -351,6 +419,7 @@ pub fn run_tray(config: AppConfig, snapshot_path: PathBuf, show_dashboard: bool)
         config_path: &config_path,
         snapshot_path: &snapshot_path,
         last_snapshot: last_snapshot.as_ref(),
+        initial_snapshot: initial_snapshot.as_ref(),
     });
 
     // Left-click or double-click on the tray icon opens/focuses the Dashboard GUI.
@@ -554,15 +623,116 @@ unsafe extern "system" fn message_wnd_proc(
             LRESULT(0)
         }
         WM_WORKER_DONE => {
+            let mut should_quit = false;
             LOCAL_RUNTIME.with(|slot| {
                 if let Some(rt) = slot.borrow_mut().as_mut() {
+                    let mut should_refresh = false;
+                    for event in rt.queues.drain_update_events() {
+                        match event {
+                            UpdateEvent::Checked(Ok(UpdateCheckResult::UpToDate {
+                                current,
+                                latest,
+                            })) => {
+                                let msg = format!(
+                                    "NetToggle RS is up to date (v{current}, latest v{latest})."
+                                );
+                                rt.dashboard
+                                    .set_update_state(UpdateUiState::UpToDate { latest });
+                                rt.dashboard.set_feedback(&msg);
+                                show_balloon(
+                                    rt.hwnd,
+                                    "No Updates Available",
+                                    &msg,
+                                    BalloonLevel::Info,
+                                );
+                                append_tray_log(&rt.log_dir, "INFO", &msg);
+                            }
+                            UpdateEvent::Checked(Ok(UpdateCheckResult::Available(info))) => {
+                                let msg = format!(
+                                    "Update available: v{} — click Update Now to install.",
+                                    info.version
+                                );
+                                rt.dashboard
+                                    .set_update_state(UpdateUiState::Available(info));
+                                rt.dashboard.set_feedback(&msg);
+                                show_balloon(rt.hwnd, "Update Available", &msg, BalloonLevel::Info);
+                                append_tray_log(&rt.log_dir, "INFO", &msg);
+                            }
+                            UpdateEvent::Checked(Err(err)) => {
+                                let msg = format!("Could not check for updates: {err}");
+                                rt.dashboard.set_update_state(UpdateUiState::Failed(err));
+                                rt.dashboard.set_feedback(&msg);
+                                show_balloon(
+                                    rt.hwnd,
+                                    "Update Check Failed",
+                                    &msg,
+                                    BalloonLevel::Warning,
+                                );
+                                append_tray_log(&rt.log_dir, "WARN", &msg);
+                            }
+                            UpdateEvent::Installed {
+                                result: Ok(msg), ..
+                            } => {
+                                rt.dashboard.set_feedback(&msg);
+                                show_balloon(rt.hwnd, "Update Installed", &msg, BalloonLevel::Info);
+                                append_tray_log(&rt.log_dir, "INFO", &msg);
+                                should_quit = true;
+                            }
+                            UpdateEvent::Installed {
+                                release,
+                                result: Err(err),
+                            } => {
+                                let msg = format!("Update failed: {err}");
+                                // Keep Update Available active so the user can retry.
+                                rt.dashboard
+                                    .set_update_state(UpdateUiState::Available(release));
+                                rt.dashboard.set_feedback(&msg);
+                                show_balloon(rt.hwnd, "Update Failed", &msg, BalloonLevel::Error);
+                                append_tray_log(&rt.log_dir, "ERROR", &msg);
+                            }
+                        }
+                    }
+                    for batch in rt.queues.drain_latency_updates() {
+                        let summary = apply_latency_updates(&mut rt.config, &batch);
+                        let (level, message) = if summary.is_empty() {
+                            (
+                                BalloonLevel::Info,
+                                "No matching static DNS profiles to update.".to_owned(),
+                            )
+                        } else {
+                            match rt.config.save_atomic(&rt.config_path) {
+                                Ok(()) => (
+                                    BalloonLevel::Info,
+                                    format!("DNS ping complete — {}", summary.join(", ")),
+                                ),
+                                Err(err) => (
+                                    BalloonLevel::Warning,
+                                    format!(
+                                        "DNS ping complete ({}), failed to save: {err}",
+                                        summary.join(", ")
+                                    ),
+                                ),
+                            }
+                        };
+                        append_tray_log(&rt.log_dir, "INFO", &message);
+                        rt.dashboard.set_feedback(&message);
+                        show_balloon(rt.hwnd, "DNS Latency Test", &message, level);
+                        should_refresh = true;
+                    }
                     for res in rt.queues.drain_worker_results() {
                         rt.dashboard.set_feedback(&res.message);
                         show_balloon(rt.hwnd, &res.title, &res.message, res.level);
+                        should_refresh = true;
                     }
-                    refresh_all(rt, false);
+                    if should_refresh {
+                        refresh_all(rt, false);
+                    }
                 }
             });
+            if should_quit {
+                // SAFETY: Exits current instance so the newly relaunched updated binary takes over.
+                unsafe { PostQuitMessage(0) };
+            }
             LRESULT(0)
         }
         WM_GUI_COMMAND => {
@@ -634,6 +804,15 @@ fn handle_gui_command(rt: &mut TrayRuntime, cmd: GuiCommand) {
         GuiCommand::DisableIcs => dispatch_action(rt, TrayAction::DisableIcs),
         GuiCommand::FlushDns => dispatch_action(rt, TrayAction::FlushDns),
         GuiCommand::RestoreSnapshot => dispatch_action(rt, TrayAction::RestoreSnapshot),
+        GuiCommand::RestoreInitialSnapshot => {
+            dispatch_action(rt, TrayAction::RestoreInitialSnapshot)
+        }
+        GuiCommand::TestProfileLatency { key } => {
+            spawn_latency_worker(rt, Some(key));
+        }
+        GuiCommand::TestAllLatencies => {
+            spawn_latency_worker(rt, None);
+        }
         GuiCommand::OpenConfig => dispatch_action(rt, TrayAction::OpenConfig),
         GuiCommand::OpenLogs => dispatch_action(rt, TrayAction::ViewLogs),
         GuiCommand::SaveProfile {
@@ -642,10 +821,24 @@ fn handle_gui_command(rt: &mut TrayRuntime, cmd: GuiCommand) {
             mode,
             ipv4,
             ipv6,
+            doh_mode,
+            doh_template,
+            dot_mode,
+            dot_host,
         } => {
             let mut next = rt.config.clone();
             match next
-                .upsert_profile(&key, &display_name, &mode, &ipv4, &ipv6)
+                .upsert_profile(
+                    &key,
+                    &display_name,
+                    &mode,
+                    &ipv4,
+                    &ipv6,
+                    doh_mode,
+                    &doh_template,
+                    dot_mode,
+                    &dot_host,
+                )
                 .and_then(|norm_key| next.save_atomic(&rt.config_path).map(|()| norm_key))
             {
                 Ok(norm_key) => {
@@ -687,6 +880,7 @@ fn handle_gui_command(rt: &mut TrayRuntime, cmd: GuiCommand) {
             notify_up,
             confirm_uplink,
             revert_secs,
+            restart_wait_ms,
             debounce_ms,
         } => {
             if !(MIN_DEBOUNCE_MS..=MAX_DEBOUNCE_MS).contains(&debounce_ms) {
@@ -695,11 +889,18 @@ fn handle_gui_command(rt: &mut TrayRuntime, cmd: GuiCommand) {
                 ));
                 return;
             }
+            if !(MIN_RESTART_WAIT_MS..=MAX_RESTART_WAIT_MS).contains(&restart_wait_ms) {
+                rt.dashboard.set_feedback(&format!(
+                    "Restart wait delay must be between {MIN_RESTART_WAIT_MS} and {MAX_RESTART_WAIT_MS} ms."
+                ));
+                return;
+            }
             let mut next = rt.config.clone();
             next.general.notify_on_link_drop = notify_drop;
             next.general.notify_on_link_up = notify_up;
             next.general.confirm_active_uplink_reset = confirm_uplink;
             next.general.reset_revert_timeout_secs = revert_secs;
+            next.general.restart_wait_ms = restart_wait_ms;
             next.general.debounce_ms = debounce_ms;
 
             match next.save_atomic(&rt.config_path) {
@@ -727,6 +928,8 @@ fn handle_gui_command(rt: &mut TrayRuntime, cmd: GuiCommand) {
                     .set_feedback(&format!("Could not create shortcut: {err}"));
             }
         },
+        GuiCommand::CheckForUpdates => spawn_update_check_worker(rt),
+        GuiCommand::InstallUpdate { release } => spawn_update_install_worker(rt, release),
     }
 }
 
@@ -741,6 +944,7 @@ fn refresh_all(rt: &mut TrayRuntime, emit_link_alerts: bool) {
     let dns_configs = fetch_dns_configs(rt.backend.as_ref(), &adapters);
     let ics = rt.backend.get_ics_state().unwrap_or_default();
     let last_snapshot = load_snapshot(&rt.snapshot_path).ok();
+    let initial_snapshot = load_snapshot(&initial_snapshot_path_for(&rt.snapshot_path)).ok();
 
     if emit_link_alerts {
         let transitions = detect_link_transitions(&rt.last_adapters, &adapters);
@@ -779,6 +983,7 @@ fn refresh_all(rt: &mut TrayRuntime, emit_link_alerts: bool) {
         config_path: &rt.config_path,
         snapshot_path: &rt.snapshot_path,
         last_snapshot: last_snapshot.as_ref(),
+        initial_snapshot: initial_snapshot.as_ref(),
     });
     rt.last_adapters = adapters;
 }
@@ -878,9 +1083,9 @@ fn build_tray_visuals(
             guid: adapter.id.guid.clone(),
         });
         let reset_label = if adapter.has_default_route {
-            "Reset Adapter (Active Uplink)..."
+            "Restart Adapter (Active Uplink)..."
         } else {
-            "Reset Adapter"
+            "Restart Adapter"
         };
         let _ = submenu.append(&MenuItem::with_id(reset_id, reset_label, true, None));
         let _ = menu.append(&submenu);
@@ -955,6 +1160,12 @@ fn build_tray_visuals(
         true,
         None,
     ));
+    let _ = menu.append(&MenuItem::with_id(
+        encode_action_id(&TrayAction::RestoreInitialSnapshot),
+        "Restore Initial Backup",
+        true,
+        None,
+    ));
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&MenuItem::with_id(
         encode_action_id(&TrayAction::ReloadConfig),
@@ -971,6 +1182,12 @@ fn build_tray_visuals(
     let _ = menu.append(&MenuItem::with_id(
         encode_action_id(&TrayAction::ViewLogs),
         "View Logs",
+        true,
+        None,
+    ));
+    let _ = menu.append(&MenuItem::with_id(
+        encode_action_id(&TrayAction::CheckForUpdates),
+        "Check for Updates",
         true,
         None,
     ));
@@ -1031,6 +1248,7 @@ fn dispatch_action(rt: &mut TrayRuntime, action: TrayAction) {
                 );
             }
         }
+        TrayAction::CheckForUpdates => spawn_update_check_worker(rt),
         TrayAction::ResetAdapter { guid } => {
             let is_active_uplink = rt
                 .last_adapters
@@ -1120,6 +1338,138 @@ fn spawn_mutation_worker(rt: &TrayRuntime, action: TrayAction, confirm_uplink: b
         });
 }
 
+fn apply_latency_updates(config: &mut AppConfig, updates: &[LatencyUpdate]) -> Vec<String> {
+    let mut summary = Vec::new();
+    for update in updates {
+        let Some(spec) = config.profiles.get(&update.key) else {
+            continue;
+        };
+        if !matches!(spec.config, crate::traits::DnsConfig::Static { .. }) {
+            continue;
+        }
+        if config
+            .set_profile_latency(&update.key, update.latency_ms, update.tested_unix)
+            .is_ok()
+        {
+            let label = match update.latency_ms {
+                Some(ms) => format!("{}: {ms} ms", update.key),
+                None => format!("{}: timeout", update.key),
+            };
+            summary.push(label);
+        }
+    }
+    summary
+}
+
+fn spawn_latency_worker(rt: &TrayRuntime, target_key: Option<String>) {
+    let targets: Vec<(String, crate::traits::DnsConfig)> = match target_key {
+        Some(key) => {
+            let norm = key.trim().to_ascii_lowercase();
+            match rt.config.profiles.get(&norm) {
+                Some(spec) if matches!(spec.config, crate::traits::DnsConfig::Static { .. }) => {
+                    vec![(norm, spec.config.clone())]
+                }
+                Some(_) => {
+                    rt.dashboard.set_feedback(
+                        "DHCP uses router-assigned DNS servers — select a static profile to test latency.",
+                    );
+                    return;
+                }
+                None => {
+                    rt.dashboard
+                        .set_feedback(&format!("Profile `{norm}` not found."));
+                    return;
+                }
+            }
+        }
+        None => rt
+            .config
+            .profiles
+            .iter()
+            .filter(|(_, spec)| matches!(spec.config, crate::traits::DnsConfig::Static { .. }))
+            .map(|(k, spec)| (k.clone(), spec.config.clone()))
+            .collect(),
+    };
+
+    if targets.is_empty() {
+        rt.dashboard
+            .set_feedback("No static DNS profiles available to test.");
+        return;
+    }
+
+    let queues = Arc::clone(&rt.queues);
+    let hwnd = rt.hwnd;
+    rt.dashboard
+        .set_feedback("Testing DNS query latency (UDP/53)...");
+
+    let _ = thread::Builder::new()
+        .name("nettoggle-dns-ping".to_owned())
+        .spawn(move || {
+            let tested_at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+
+            let mut updates = Vec::with_capacity(targets.len());
+            for (key, dns_cfg) in &targets {
+                let res = test_profile_latency(dns_cfg, DEFAULT_DNS_PING_TIMEOUT);
+                updates.push(LatencyUpdate {
+                    key: key.clone(),
+                    latency_ms: res.latency_ms,
+                    tested_unix: tested_at,
+                });
+            }
+
+            // Apply and persist on the UI thread inside `WM_WORKER_DONE` so `rt.config`
+            // updates immediately without racing against concurrent GUI profile edits.
+            queues.push_latency_updates(updates);
+            hwnd.post(WM_WORKER_DONE);
+        });
+}
+
+fn spawn_update_check_worker(rt: &TrayRuntime) {
+    let queues = Arc::clone(&rt.queues);
+    let hwnd = rt.hwnd;
+    rt.dashboard.set_update_state(UpdateUiState::Checking);
+    rt.dashboard
+        .set_feedback("Checking GitHub Releases for updates...");
+
+    let _ = thread::Builder::new()
+        .name("nettoggle-update-check".to_owned())
+        .spawn(move || {
+            let result = check_for_update(env!("CARGO_PKG_VERSION"));
+            queues.push_update_event(UpdateEvent::Checked(result));
+            hwnd.post(WM_WORKER_DONE);
+        });
+}
+
+fn spawn_update_install_worker(rt: &TrayRuntime, release: ReleaseInfo) {
+    let queues = Arc::clone(&rt.queues);
+    let hwnd = rt.hwnd;
+    rt.dashboard.set_update_state(UpdateUiState::Installing {
+        version: release.version.clone(),
+    });
+    rt.dashboard.set_feedback(&format!(
+        "Downloading and verifying NetToggle RS v{}...",
+        release.version
+    ));
+
+    let _ = thread::Builder::new()
+        .name("nettoggle-update-install".to_owned())
+        .spawn(move || {
+            let result =
+                download_and_install_update(&release, env!("CARGO_PKG_VERSION")).map(|path| {
+                    format!(
+                        "Updated to v{} at {} — restarting...",
+                        release.version,
+                        path.display()
+                    )
+                });
+            queues.push_update_event(UpdateEvent::Installed { release, result });
+            hwnd.post(WM_WORKER_DONE);
+        });
+}
+
 fn run_elevated_action(
     action: &TrayAction,
     confirm_uplink: bool,
@@ -1158,10 +1508,16 @@ fn run_elevated_action(
         ],
         TrayAction::FlushDns => vec!["--flush-dns".to_owned()],
         TrayAction::RestoreSnapshot => vec!["--restore-snapshot".to_owned(), snap_str],
+        TrayAction::RestoreInitialSnapshot => vec![
+            "--snapshot-path".to_owned(),
+            snap_str,
+            "--restore-initial".to_owned(),
+        ],
         TrayAction::OpenDashboard
         | TrayAction::ReloadConfig
         | TrayAction::OpenConfig
         | TrayAction::ViewLogs
+        | TrayAction::CheckForUpdates
         | TrayAction::Quit => {
             return Ok("No elevation needed.".to_owned());
         }
@@ -1197,7 +1553,7 @@ fn run_direct_action(
                 std::slice::from_ref(info),
                 format!("apply-dns:{profile}"),
             ) {
-                let _ = save_snapshot_atomic(snapshot_path, &snap);
+                let _ = save_mutation_snapshots(snapshot_path, &snap);
             }
             backend.apply_dns(&info.id, &resolved)?;
             backend.flush_dns()?;
@@ -1218,8 +1574,8 @@ fn run_direct_action(
                 0 => None,
                 secs => Some(secs),
             };
-            backend.reset_adapter(&info.id, timeout)?;
-            Ok(format!("Reset adapter {}.", info.friendly_name))
+            backend.reset_adapter(&info.id, config.general.restart_wait_ms, timeout)?;
+            Ok(format!("Restarted adapter {}.", info.friendly_name))
         }
         TrayAction::EnableIcs {
             public_guid,
@@ -1239,7 +1595,7 @@ fn run_direct_action(
                     selector: private_guid.clone(),
                 })?;
             if let Ok(snap) = capture_snapshot(backend, "ics-enable") {
-                let _ = save_snapshot_atomic(snapshot_path, &snap);
+                let _ = save_mutation_snapshots(snapshot_path, &snap);
             }
             backend.enable_ics(&public.id, &private.id)?;
             Ok(format!(
@@ -1249,7 +1605,7 @@ fn run_direct_action(
         }
         TrayAction::DisableIcs => {
             if let Ok(snap) = capture_snapshot(backend, "ics-disable") {
-                let _ = save_snapshot_atomic(snapshot_path, &snap);
+                let _ = save_mutation_snapshots(snapshot_path, &snap);
             }
             backend.disable_ics()?;
             Ok("Disabled Internet Connection Sharing.".to_owned())
@@ -1270,10 +1626,29 @@ fn run_direct_action(
                 })?;
             Ok(format!("Restored DNS snapshot for {count} adapter(s)."))
         }
+        TrayAction::RestoreInitialSnapshot => {
+            let init_path = initial_snapshot_path_for(snapshot_path);
+            let snap = load_snapshot(&init_path).map_err(|err| BackendError::InvalidInput {
+                field: "initial_snapshot",
+                detail: format!(
+                    "initial backup not found at `{}`: {err}",
+                    init_path.display()
+                ),
+            })?;
+            let count =
+                restore_dns_snapshot(backend, &snap).map_err(|err| BackendError::InvalidInput {
+                    field: "initial_snapshot_restore",
+                    detail: err.to_string(),
+                })?;
+            Ok(format!(
+                "Restored original initial backup for {count} adapter(s)."
+            ))
+        }
         TrayAction::OpenDashboard
         | TrayAction::ReloadConfig
         | TrayAction::OpenConfig
         | TrayAction::ViewLogs
+        | TrayAction::CheckForUpdates
         | TrayAction::Quit => Ok("Handled on UI thread.".to_owned()),
     }
 }
@@ -1392,8 +1767,10 @@ mod tests {
             TrayAction::DisableIcs,
             TrayAction::FlushDns,
             TrayAction::RestoreSnapshot,
+            TrayAction::RestoreInitialSnapshot,
             TrayAction::OpenConfig,
             TrayAction::ViewLogs,
+            TrayAction::CheckForUpdates,
             TrayAction::Quit,
         ];
         for action in cases {
@@ -1438,5 +1815,48 @@ mod tests {
         let mut buf = [0u16; 4];
         copy_utf16_truncated(&mut buf, "abcdefgh");
         assert_eq!(buf.last(), Some(&0));
+    }
+
+    #[test]
+    fn apply_latency_updates_syncs_static_profiles_and_skips_dhcp_or_deleted() {
+        let mut cfg = AppConfig::default();
+        let updates = vec![
+            LatencyUpdate {
+                key: "cloudflare".to_owned(),
+                latency_ms: Some(37),
+                tested_unix: 1_766_570_000,
+            },
+            LatencyUpdate {
+                key: "quad9".to_owned(),
+                latency_ms: None,
+                tested_unix: 1_766_570_000,
+            },
+            LatencyUpdate {
+                key: "dhcp".to_owned(),
+                latency_ms: None,
+                tested_unix: 1_766_570_000,
+            },
+            LatencyUpdate {
+                key: "deleted".to_owned(),
+                latency_ms: Some(12),
+                tested_unix: 1_766_570_000,
+            },
+        ];
+
+        let summary = apply_latency_updates(&mut cfg, &updates);
+        assert_eq!(summary, vec!["cloudflare: 37 ms", "quad9: timeout"]);
+        assert_eq!(
+            cfg.profiles.get("cloudflare").unwrap().last_latency_ms,
+            Some(37)
+        );
+        assert_eq!(cfg.profiles.get("quad9").unwrap().last_latency_ms, None);
+        assert_eq!(
+            cfg.profiles.get("quad9").unwrap().last_latency_tested_unix,
+            Some(1_766_570_000)
+        );
+        assert_eq!(
+            cfg.profiles.get("dhcp").unwrap().last_latency_tested_unix,
+            None
+        );
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "nettoggle-rs"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Lightweight Windows network adapter, DNS profile, and ICS quick-toggle utility"
@@ -31,6 +31,7 @@ windows = { version = "0.101.0", features = [
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_NetworkManagement_WindowsFirewall",
+    "Win32_Networking_WinHttp",
     "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_System_Com",

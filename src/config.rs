@@ -14,12 +14,24 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::traits::{DnsConfig, DnsProfile, normalize_guid};
+use crate::traits::{
+    DnsConfig, DnsProfile, DohMode, DohSettings, DotMode, DotSettings, normalize_guid,
+};
 
 /// Minimum permitted notification debounce window in milliseconds.
 pub const MIN_DEBOUNCE_MS: u64 = 50;
 /// Maximum permitted notification debounce window in milliseconds.
 pub const MAX_DEBOUNCE_MS: u64 = 5_000;
+/// Default pause between disabling and re-enabling an adapter during a restart.
+pub const DEFAULT_RESTART_WAIT_MS: u64 = 800;
+/// Minimum permitted restart wait delay in milliseconds.
+pub const MIN_RESTART_WAIT_MS: u64 = 100;
+/// Maximum permitted restart wait delay in milliseconds.
+pub const MAX_RESTART_WAIT_MS: u64 = 30_000;
+
+const fn default_restart_wait_ms() -> u64 {
+    DEFAULT_RESTART_WAIT_MS
+}
 
 /// Errors produced when locating, reading, parsing, or validating `config.toml`.
 #[derive(Debug, Error)]
@@ -61,6 +73,9 @@ pub enum ConfigError {
 pub struct GeneralConfig {
     /// Debounce window (milliseconds) for coalescing rapid interface/IP notifications.
     pub debounce_ms: u64,
+    /// Delay (milliseconds) between disabling and re-enabling an adapter during Restart Adapter.
+    #[serde(default = "default_restart_wait_ms")]
+    pub restart_wait_ms: u64,
     /// Optional auto-revert timeout (seconds) when bouncing the active uplink adapter (`0` disables).
     pub reset_revert_timeout_secs: u64,
     /// Whether to require confirmation before resetting the active uplink adapter.
@@ -79,6 +94,7 @@ impl Default for GeneralConfig {
     fn default() -> Self {
         Self {
             debounce_ms: 350,
+            restart_wait_ms: DEFAULT_RESTART_WAIT_MS,
             reset_revert_timeout_secs: 15,
             confirm_active_uplink_reset: true,
             notify_on_link_drop: true,
@@ -96,6 +112,18 @@ pub struct ProfileSpec {
     pub display_name: String,
     /// DNS mode and IPv4/IPv6 server lists.
     pub config: DnsConfig,
+    /// Optional Windows 11 native DoH settings.
+    #[serde(default)]
+    pub doh: DohSettings,
+    /// Optional Windows 11 24H2+ native DoT (`netsh dnsclient`) settings.
+    #[serde(default)]
+    pub dot: DotSettings,
+    /// Most recent measured DNS query round-trip latency in milliseconds (`None` if untested).
+    #[serde(default)]
+    pub last_latency_ms: Option<u32>,
+    /// Unix timestamp in seconds when `last_latency_ms` was recorded.
+    #[serde(default)]
+    pub last_latency_tested_unix: Option<u64>,
 }
 
 impl ProfileSpec {
@@ -104,6 +132,8 @@ impl ProfileSpec {
         DnsProfile {
             name: name.into(),
             config: self.config.clone(),
+            doh: self.doh.clone(),
+            dot: self.dot.clone(),
         }
     }
 }
@@ -152,6 +182,26 @@ struct RawProfile {
     ipv4: Vec<String>,
     #[serde(default)]
     ipv6: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_doh_off")]
+    doh_mode: DohMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    doh_template: Option<String>,
+    #[serde(default, skip_serializing_if = "is_dot_off")]
+    dot_mode: DotMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dot_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_latency_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_latency_tested_unix: Option<u64>,
+}
+
+const fn is_doh_off(mode: &DohMode) -> bool {
+    matches!(mode, DohMode::Off)
+}
+
+const fn is_dot_off(mode: &DotMode) -> bool {
+    matches!(mode, DotMode::Off)
 }
 
 impl Default for AppConfig {
@@ -162,6 +212,10 @@ impl Default for AppConfig {
             ProfileSpec {
                 display_name: "Automatic (DHCP)".to_owned(),
                 config: DnsConfig::Dhcp,
+                doh: DohSettings::default(),
+                dot: DotSettings::default(),
+                last_latency_ms: None,
+                last_latency_tested_unix: None,
             },
         );
         profiles.insert(
@@ -175,6 +229,16 @@ impl Default for AppConfig {
                         Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1001),
                     ],
                 },
+                doh: DohSettings {
+                    mode: DohMode::Auto,
+                    template: Some("https://cloudflare-dns.com/dns-query".to_owned()),
+                },
+                dot: DotSettings {
+                    mode: DotMode::Off,
+                    host: Some("one.one.one.one".to_owned()),
+                },
+                last_latency_ms: None,
+                last_latency_tested_unix: None,
             },
         );
         profiles.insert(
@@ -188,6 +252,16 @@ impl Default for AppConfig {
                         Ipv6Addr::new(0x2620, 0xfe, 0, 0, 0, 0, 0, 0x9),
                     ],
                 },
+                doh: DohSettings {
+                    mode: DohMode::Auto,
+                    template: Some("https://dns.quad9.net/dns-query".to_owned()),
+                },
+                dot: DotSettings {
+                    mode: DotMode::Off,
+                    host: Some("dns.quad9.net".to_owned()),
+                },
+                last_latency_ms: None,
+                last_latency_tested_unix: None,
             },
         );
         profiles.insert(
@@ -201,6 +275,16 @@ impl Default for AppConfig {
                         Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8844),
                     ],
                 },
+                doh: DohSettings {
+                    mode: DohMode::Auto,
+                    template: Some("https://dns.google/dns-query".to_owned()),
+                },
+                dot: DotSettings {
+                    mode: DotMode::Off,
+                    host: Some("dns.google".to_owned()),
+                },
+                last_latency_ms: None,
+                last_latency_tested_unix: None,
             },
         );
         Self {
@@ -268,12 +352,24 @@ impl AppConfig {
                     mode: "dhcp".to_owned(),
                     ipv4: Vec::new(),
                     ipv6: Vec::new(),
+                    doh_mode: DohMode::Off,
+                    doh_template: None,
+                    dot_mode: DotMode::Off,
+                    dot_host: None,
+                    last_latency_ms: spec.last_latency_ms,
+                    last_latency_tested_unix: spec.last_latency_tested_unix,
                 },
                 DnsConfig::Static { ipv4, ipv6 } => RawProfile {
                     display_name: spec.display_name.clone(),
                     mode: "static".to_owned(),
                     ipv4: ipv4.iter().map(ToString::to_string).collect(),
                     ipv6: ipv6.iter().map(ToString::to_string).collect(),
+                    doh_mode: spec.doh.mode,
+                    doh_template: spec.doh.template.clone(),
+                    dot_mode: spec.dot.mode,
+                    dot_host: spec.dot.host.clone(),
+                    last_latency_ms: spec.last_latency_ms,
+                    last_latency_tested_unix: spec.last_latency_tested_unix,
                 },
             };
             profiles.insert(key.clone(), raw);
@@ -348,6 +444,7 @@ impl AppConfig {
     }
 
     /// Validates and inserts or updates a DNS profile by key (returning the normalized key).
+    #[allow(clippy::too_many_arguments)]
     pub fn upsert_profile(
         &mut self,
         raw_key: &str,
@@ -355,17 +452,73 @@ impl AppConfig {
         mode: &str,
         ipv4_raw: &str,
         ipv6_raw: &str,
+        doh_mode: DohMode,
+        doh_template_raw: &str,
+        dot_mode: DotMode,
+        dot_host_raw: &str,
     ) -> Result<String, ConfigError> {
         let key = normalize_profile_key(raw_key)?;
+        let prev_latency = self
+            .profiles
+            .get(&key)
+            .map(|p| (p.last_latency_ms, p.last_latency_tested_unix));
+        let doh_template = {
+            let trimmed = doh_template_raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        };
+        let dot_host = {
+            let trimmed = dot_host_raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        };
         let raw_profile = RawProfile {
             display_name: display_name.trim().to_owned(),
             mode: mode.trim().to_owned(),
             ipv4: split_ip_entries(ipv4_raw),
             ipv6: split_ip_entries(ipv6_raw),
+            doh_mode,
+            doh_template,
+            dot_mode,
+            dot_host,
+            last_latency_ms: prev_latency.and_then(|(ms, _)| ms),
+            last_latency_tested_unix: prev_latency.and_then(|(_, ts)| ts),
         };
-        let spec = validate_profile(&key, raw_profile)?;
+        let mut spec = validate_profile(&key, raw_profile)?;
+        if let Some(prev) = self.profiles.get(&key)
+            && prev.config != spec.config
+        {
+            // Clear stale latency when the target server IPs change.
+            spec.last_latency_ms = None;
+            spec.last_latency_tested_unix = None;
+        }
         self.profiles.insert(key.clone(), spec);
         Ok(key)
+    }
+
+    /// Updates the stored DNS query latency result for an existing profile.
+    pub fn set_profile_latency(
+        &mut self,
+        key: &str,
+        latency_ms: Option<u32>,
+        tested_unix: u64,
+    ) -> Result<(), ConfigError> {
+        let norm = key.trim().to_ascii_lowercase();
+        let spec = self
+            .profiles
+            .get_mut(&norm)
+            .ok_or_else(|| ConfigError::ProfileNotFound {
+                name: key.trim().to_owned(),
+            })?;
+        spec.last_latency_ms = latency_ms;
+        spec.last_latency_tested_unix = Some(tested_unix);
+        Ok(())
     }
 
     /// Removes a DNS profile by key, refusing to delete the last remaining profile.
@@ -475,6 +628,15 @@ fn validate_general(general: &GeneralConfig) -> Result<(), ConfigError> {
             ),
         });
     }
+    if !(MIN_RESTART_WAIT_MS..=MAX_RESTART_WAIT_MS).contains(&general.restart_wait_ms) {
+        return Err(ConfigError::Validation {
+            field: "general.restart_wait_ms".to_owned(),
+            detail: format!(
+                "must be between {MIN_RESTART_WAIT_MS} and {MAX_RESTART_WAIT_MS} ms (got {})",
+                general.restart_wait_ms
+            ),
+        });
+    }
 
     let level = general.log_level.trim().to_ascii_lowercase();
     if !["error", "warn", "info", "debug", "trace"].contains(&level.as_str()) {
@@ -568,10 +730,163 @@ fn validate_profile(key: &str, raw: RawProfile) -> Result<ProfileSpec, ConfigErr
         }
     };
 
+    let doh = validate_doh(key, &config, raw.doh_mode, raw.doh_template.as_deref())?;
+    let dot = validate_dot(key, &config, raw.dot_mode, raw.dot_host.as_deref())?;
+
     Ok(ProfileSpec {
         display_name,
         config,
+        doh,
+        dot,
+        last_latency_ms: raw.last_latency_ms,
+        last_latency_tested_unix: raw.last_latency_tested_unix,
     })
+}
+
+fn validate_dot(
+    key: &str,
+    config: &DnsConfig,
+    mode: DotMode,
+    raw_host: Option<&str>,
+) -> Result<DotSettings, ConfigError> {
+    let host = raw_host
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    if matches!(config, DnsConfig::Dhcp) {
+        if mode != DotMode::Off || host.is_some() {
+            return Err(ConfigError::Validation {
+                field: format!("profiles.{key}.dot_mode"),
+                detail: "DHCP profiles cannot configure custom DoT settings".to_owned(),
+            });
+        }
+        return Ok(DotSettings::default());
+    }
+
+    if let Some(ref h) = host
+        && !is_valid_dot_host(h)
+    {
+        return Err(ConfigError::Validation {
+            field: format!("profiles.{key}.dot_host"),
+            detail: format!(
+                "DoT host `{h}` must be a hostname with optional :port (e.g. dns.quad9.net or dns.quad9.net:853)"
+            ),
+        });
+    }
+
+    if mode.requires_host() && host.is_none() {
+        return Err(ConfigError::Validation {
+            field: format!("profiles.{key}.dot_host"),
+            detail: format!(
+                "DoT mode `{}` requires a hostname (e.g. one.one.one.one)",
+                mode.label()
+            ),
+        });
+    }
+
+    Ok(DotSettings { mode, host })
+}
+
+/// Validates a DoT hostname with optional `:port` (`1..=65535`).
+pub fn is_valid_dot_host(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains("://") || trimmed.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let (host, port_opt) = match trimmed.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (trimmed, None),
+    };
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.starts_with('-')
+        || host.ends_with('-')
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    {
+        return false;
+    }
+    if let Some(p) = port_opt {
+        let Ok(port) = p.parse::<u16>() else {
+            return false;
+        };
+        if port == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Normalizes a DoT hostname to `host:port` (appending `:853` when no port is given).
+pub fn normalize_dot_host(raw: &str) -> Result<String, ConfigError> {
+    let trimmed = raw.trim();
+    if !is_valid_dot_host(trimmed) {
+        return Err(ConfigError::Validation {
+            field: "dot_host".to_owned(),
+            detail: format!("invalid DoT host `{trimmed}`"),
+        });
+    }
+    if trimmed.contains(':') {
+        Ok(trimmed.to_ascii_lowercase())
+    } else {
+        Ok(format!("{}:853", trimmed.to_ascii_lowercase()))
+    }
+}
+
+fn validate_doh(
+    key: &str,
+    config: &DnsConfig,
+    mode: DohMode,
+    raw_template: Option<&str>,
+) -> Result<DohSettings, ConfigError> {
+    let template = raw_template
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    if matches!(config, DnsConfig::Dhcp) {
+        if mode != DohMode::Off || template.is_some() {
+            return Err(ConfigError::Validation {
+                field: format!("profiles.{key}.doh_mode"),
+                detail: "DHCP profiles cannot configure custom DoH settings".to_owned(),
+            });
+        }
+        return Ok(DohSettings::default());
+    }
+
+    if let Some(ref url) = template
+        && !is_valid_doh_template(url)
+    {
+        return Err(ConfigError::Validation {
+            field: format!("profiles.{key}.doh_template"),
+            detail: format!(
+                "DoH template `{url}` must start with `https://` and have no whitespace"
+            ),
+        });
+    }
+
+    if mode.requires_template() && template.is_none() {
+        return Err(ConfigError::Validation {
+            field: format!("profiles.{key}.doh_template"),
+            detail: format!(
+                "DoH mode `{}` requires an `https://` template URL",
+                mode.label()
+            ),
+        });
+    }
+
+    Ok(DohSettings { mode, template })
+}
+
+/// Returns `true` if `url` is a syntactically plausible HTTPS DoH URI template.
+pub fn is_valid_doh_template(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed.starts_with("https://")
+        && trimmed.len() > "https://a".len()
+        && !trimmed.chars().any(char::is_whitespace)
 }
 
 fn validate_ics_preset(index: usize, preset: IcsPreset) -> Result<IcsPreset, ConfigError> {
@@ -767,9 +1082,21 @@ mode = "dhcp"
                 "static",
                 "94.140.14.15, 94.140.15.16",
                 "2a10:50c0::bad1:ff, 2a10:50c0::bad2:ff",
+                DohMode::AutoFallback,
+                "https://family.adguard-dns.com/dns-query",
+                DotMode::Strict,
+                "family.adguard-dns.com",
             )
             .unwrap();
         assert_eq!(key, "adguard-family");
+        assert!(is_valid_dot_host("dns.quad9.net"));
+        assert!(is_valid_dot_host("dns.quad9.net:853"));
+        assert!(!is_valid_dot_host("https://dns.quad9.net"));
+        assert!(!is_valid_dot_host("dns.quad9.net:0"));
+        assert!(!is_valid_dot_host("bad host; calc"));
+        assert_eq!(normalize_dot_host("DNS.Google").unwrap(), "dns.google:853");
+        cfg.set_profile_latency(&key, Some(22), 1_700_000_000)
+            .unwrap();
 
         let dir = std::env::temp_dir().join(format!(
             "nettoggle_cfg_roundtrip_{}",

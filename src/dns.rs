@@ -6,25 +6,40 @@
 
 use std::mem::transmute;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::os::windows::process::CommandExt;
+use std::process::Command;
 use std::ptr;
 
 use windows::Win32::Foundation::{ERROR_NOT_FOUND, FreeLibrary, GetLastError, HMODULE, NO_ERROR};
 use windows::Win32::NetworkManagement::IpHelper::{
-    DNS_INTERFACE_SETTINGS, DNS_INTERFACE_SETTINGS_VERSION1, DNS_SETTING_IPV6,
-    DNS_SETTING_NAMESERVER, FreeInterfaceDnsSettings, GetInterfaceDnsSettings,
-    SetInterfaceDnsSettings,
+    DNS_DOH_SERVER_SETTINGS, DNS_DOH_SERVER_SETTINGS_ENABLE, DNS_DOH_SERVER_SETTINGS_ENABLE_AUTO,
+    DNS_DOH_SERVER_SETTINGS_FALLBACK_TO_UDP, DNS_INTERFACE_SETTINGS,
+    DNS_INTERFACE_SETTINGS_VERSION1, DNS_INTERFACE_SETTINGS_VERSION3, DNS_INTERFACE_SETTINGS3,
+    DNS_SERVER_PROPERTY, DNS_SERVER_PROPERTY_TYPES, DNS_SERVER_PROPERTY_VERSION1, DNS_SETTING_DOH,
+    DNS_SETTING_IPV6, DNS_SETTING_NAMESERVER, DnsServerDohProperty, FreeInterfaceDnsSettings,
+    GetInterfaceDnsSettings, SetInterfaceDnsSettings,
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
 use windows::core::{GUID, PCSTR, PCWSTR, PWSTR};
 
 use crate::adapters::{Win32AdapterBackend, pwstr_to_string, str_to_utf16_nul};
+use crate::config::normalize_dot_host;
 use crate::traits::{
-    AdapterDnsConfig, AdapterId, AdapterInfo, BackendError, DnsFamilyConfig, DnsProfile, IcsState,
-    NetworkBackend,
+    AdapterDnsConfig, AdapterId, AdapterInfo, BackendError, DnsFamilyConfig, DnsProfile, DohMode,
+    DohSettings, DotMode, DotSettings, IcsState, NetworkBackend,
 };
+
+/// Windows `CREATE_NO_WINDOW` flag so `netsh` never flashes a console window.
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// Minimum Windows build exposing `netsh dnsclient` DoT (`dothost=`) support (Windows 11 24H2).
+pub const MIN_DOT_WINDOWS_BUILD: u32 = 26_100;
 
 /// Win32 `ERROR_FILE_NOT_FOUND` (sometimes returned when an IPv6 stack binding is absent).
 const WIN32_ERROR_FILE_NOT_FOUND: u32 = 2;
+/// Win32 `ERROR_NOT_SUPPORTED` / `ERROR_INVALID_PARAMETER` used to detect pre-DoH Windows builds.
+const WIN32_ERROR_NOT_SUPPORTED: u32 = 50;
+const WIN32_ERROR_INVALID_PARAMETER: u32 = 87;
 /// Maximum wide characters scanned when reading `DNS_INTERFACE_SETTINGS::NameServer`.
 const MAX_NAMESERVER_UNITS: usize = 4096;
 
@@ -79,7 +94,12 @@ impl NetworkBackend for Win32DnsBackend {
                 selector: adapter.to_string(),
             })?;
         let previous = get_interface_dns_config(adapter)?;
-        let target = AdapterDnsConfig::from_profile_config(&profile.config, info.ipv6_enabled);
+        let target = AdapterDnsConfig::from_profile_with_encryption(
+            &profile.config,
+            info.ipv6_enabled,
+            &profile.doh,
+            &profile.dot,
+        );
         tracing::info!(
             adapter = %info.friendly_name,
             luid = format_args!("{:#018x}", adapter.luid),
@@ -111,9 +131,11 @@ impl NetworkBackend for Win32DnsBackend {
     fn reset_adapter(
         &self,
         adapter: &AdapterId,
+        restart_wait_ms: u64,
         revert_timeout_secs: Option<u64>,
     ) -> Result<(), BackendError> {
-        self.adapters.reset_adapter(adapter, revert_timeout_secs)
+        self.adapters
+            .reset_adapter(adapter, restart_wait_ms, revert_timeout_secs)
     }
 }
 
@@ -164,12 +186,74 @@ impl Drop for LibraryGuard {
     }
 }
 
-/// Reads the exact IPv4 and IPv6 DNS settings (`Dhcp`, `Static`, or `Unavailable`) for `adapter`.
+/// Reads the exact IPv4, IPv6, and (on Windows 11+) DoH DNS settings for `adapter`.
 pub fn get_interface_dns_config(adapter: &AdapterId) -> Result<AdapterDnsConfig, BackendError> {
     let guid = parse_guid_to_win32(&adapter.guid)?;
     let ipv4 = query_ipv4_dns(guid, adapter)?;
     let ipv6 = query_ipv6_dns(guid, adapter)?;
-    Ok(AdapterDnsConfig { ipv4, ipv6 })
+    let doh = query_doh_settings(guid);
+    Ok(AdapterDnsConfig {
+        ipv4,
+        ipv6,
+        doh,
+        dot: DotSettings::default(),
+    })
+}
+
+/// RAII guard for `DNS_INTERFACE_SETTINGS3` populated by `GetInterfaceDnsSettings`.
+struct DnsSettings3Guard(DNS_INTERFACE_SETTINGS3);
+
+impl Drop for DnsSettings3Guard {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` shares the versioned header expected by `FreeInterfaceDnsSettings`.
+        unsafe {
+            FreeInterfaceDnsSettings((&mut self.0 as *mut DNS_INTERFACE_SETTINGS3).cast());
+        }
+    }
+}
+
+fn query_doh_settings(guid: GUID) -> DohSettings {
+    let mut guard = DnsSettings3Guard(DNS_INTERFACE_SETTINGS3 {
+        Version: DNS_INTERFACE_SETTINGS_VERSION3,
+        Flags: u64::from(DNS_SETTING_NAMESERVER | DNS_SETTING_DOH),
+        ..DNS_INTERFACE_SETTINGS3::default()
+    });
+    // SAFETY: `guard.0` starts with `Version = 3` and is freed by `DnsSettings3Guard::drop`.
+    let status = unsafe {
+        GetInterfaceDnsSettings(
+            guid,
+            (&mut guard.0 as *mut DNS_INTERFACE_SETTINGS3).cast::<DNS_INTERFACE_SETTINGS>(),
+        )
+    };
+    if status != NO_ERROR || guard.0.cServerProperties == 0 || guard.0.ServerProperties.is_null() {
+        return DohSettings::default();
+    }
+
+    // SAFETY: `cServerProperties` and `ServerProperties` were populated by Windows.
+    let props = unsafe {
+        std::slice::from_raw_parts(guard.0.ServerProperties, guard.0.cServerProperties as usize)
+    };
+    for prop in props {
+        if prop.Type != DnsServerDohProperty {
+            continue;
+        }
+        // SAFETY: `prop.Type == DnsServerDohProperty` guarantees `DohSettings` is active.
+        let doh_ptr = unsafe { prop.Property.DohSettings };
+        if doh_ptr.is_null() {
+            continue;
+        }
+        // SAFETY: `doh_ptr` is non-null and alive while `guard` is in scope.
+        let raw_doh = unsafe { &*doh_ptr };
+        let mode = doh_mode_from_flags(raw_doh.Flags);
+        let template =
+            unsafe { pwstr_to_string(raw_doh.Template, MAX_NAMESERVER_UNITS, "Template") }
+                .ok()
+                .filter(|s| !s.is_empty());
+        if mode != DohMode::Off || template.is_some() {
+            return DohSettings { mode, template };
+        }
+    }
+    DohSettings::default()
 }
 
 fn query_ipv4_dns(
@@ -251,11 +335,13 @@ pub fn set_interface_dns_config(
         }
         DnsFamilyConfig::Static { servers } => {
             let formatted = format_ipv4_list(servers);
-            apply_raw_nameservers(
+            apply_nameservers_with_doh(
                 guid,
                 adapter,
                 u64::from(DNS_SETTING_NAMESERVER),
                 &formatted,
+                servers.len(),
+                &target.doh,
                 "IPv4",
             )?;
             applied_ipv4 = true;
@@ -273,7 +359,15 @@ pub fn set_interface_dns_config(
         DnsFamilyConfig::Dhcp => apply_raw_nameservers(guid, adapter, ipv6_flags, "", "IPv6"),
         DnsFamilyConfig::Static { servers } => {
             let formatted = format_ipv6_list(servers);
-            apply_raw_nameservers(guid, adapter, ipv6_flags, &formatted, "IPv6")
+            apply_nameservers_with_doh(
+                guid,
+                adapter,
+                ipv6_flags,
+                &formatted,
+                servers.len(),
+                &target.doh,
+                "IPv6",
+            )
         }
         DnsFamilyConfig::Unavailable => {
             tracing::debug!(
@@ -297,6 +391,207 @@ pub fn set_interface_dns_config(
             attempt_ipv4_rollback(guid, adapter, &previous.ipv4);
         }
         return Err(err);
+    }
+
+    if target.dot.mode != DotMode::Off {
+        let mut servers: Vec<IpAddr> = Vec::new();
+        if let DnsFamilyConfig::Static { servers: v4 } = &target.ipv4 {
+            servers.extend(v4.iter().copied().map(IpAddr::V4));
+        }
+        if let DnsFamilyConfig::Static { servers: v6 } = &target.ipv6 {
+            servers.extend(v6.iter().copied().map(IpAddr::V6));
+        }
+        apply_dot_settings(adapter, &servers, &target.dot)?;
+    }
+
+    Ok(())
+}
+
+/// Returns `true` when the OS build and `netsh dnsclient add encryption ?` support `dothost=`.
+pub fn is_dot_supported(build_number: u32, add_encryption_help: &str) -> bool {
+    build_number >= MIN_DOT_WINDOWS_BUILD
+        && add_encryption_help.to_ascii_lowercase().contains("dothost")
+}
+
+/// Builds discrete arguments to enable DoT globally via `netsh dnsclient`.
+pub const fn build_dot_global_args() -> [&'static str; 4] {
+    ["dnsclient", "add", "global", "dot=yes"]
+}
+
+/// Builds discrete arguments for `netsh dnsclient <add|set> encryption` with DoT parameters.
+pub fn build_dot_encryption_args(
+    verb: &str,
+    server: IpAddr,
+    dot_host: &str,
+    mode: DotMode,
+) -> Result<Vec<String>, BackendError> {
+    if !matches!(verb, "add" | "set") {
+        return Err(BackendError::InvalidInput {
+            field: "netsh_verb",
+            detail: format!("unsupported netsh verb `{verb}`"),
+        });
+    }
+    let normalized_host =
+        normalize_dot_host(dot_host).map_err(|err| BackendError::InvalidInput {
+            field: "dot_host",
+            detail: err.to_string(),
+        })?;
+    let (autoupgrade, udpfallback) = match mode {
+        DotMode::Off => ("no", "yes"),
+        DotMode::Auto => ("yes", "yes"),
+        DotMode::AutoFallback => ("yes", "yes"),
+        DotMode::Strict => ("yes", "no"),
+    };
+    Ok(vec![
+        "dnsclient".to_owned(),
+        verb.to_owned(),
+        "encryption".to_owned(),
+        format!("server={server}"),
+        format!("dothost={normalized_host}"),
+        format!("autoupgrade={autoupgrade}"),
+        format!("udpfallback={udpfallback}"),
+    ])
+}
+
+/// Builds discrete arguments for `netsh dnsclient delete encryption` for a DoT mapping.
+pub fn build_dot_delete_args(server: IpAddr) -> Vec<String> {
+    vec![
+        "dnsclient".to_owned(),
+        "delete".to_owned(),
+        "encryption".to_owned(),
+        format!("server={server}"),
+        "protocol=dot".to_owned(),
+    ]
+}
+
+fn windows_build_number() -> Option<u32> {
+    let subkey = str_to_utf16_nul(
+        "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
+        "reg_subkey",
+    )
+    .ok()?;
+    let value = str_to_utf16_nul("CurrentBuildNumber", "reg_value").ok()?;
+    let mut buf = [0u16; 32];
+    let mut byte_len = u32::try_from(size_of_val(&buf)).ok()?;
+    // SAFETY: Reads a short REG_SZ build string from `HKLM` into stack buffer `buf`.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR::from_raw(subkey.as_ptr()),
+            PCWSTR::from_raw(value.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut byte_len),
+        )
+    };
+    if status != NO_ERROR {
+        return None;
+    }
+    let units = (byte_len as usize / 2).min(buf.len());
+    let text = String::from_utf16_lossy(buf.get(..units)?);
+    text.trim_end_matches('\0').trim().parse::<u32>().ok()
+}
+
+fn run_netsh(args: &[String]) -> Result<String, String> {
+    let output = Command::new("netsh")
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|err| format!("failed to launch netsh: {err}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    if output.status.success() {
+        Ok(stdout)
+    } else {
+        let detail = if stderr.trim().is_empty() {
+            stdout.trim()
+        } else {
+            stderr.trim()
+        };
+        Err(format!("netsh exited with {}: {detail}", output.status))
+    }
+}
+
+fn apply_dot_settings(
+    adapter: &AdapterId,
+    servers: &[IpAddr],
+    dot: &DotSettings,
+) -> Result<(), BackendError> {
+    if dot.mode == DotMode::Off || servers.is_empty() {
+        return Ok(());
+    }
+
+    let build = windows_build_number().unwrap_or(0);
+    let help = Command::new("netsh")
+        .args(["dnsclient", "add", "encryption", "?"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+
+    if !is_dot_supported(build, &help) {
+        let msg = format!(
+            "Native DoT via `netsh dnsclient` requires Windows 11 24H2 (build {MIN_DOT_WINDOWS_BUILD}+) or Windows Server 2025 (current build {build}). Use DoH on this Windows build."
+        );
+        if dot.mode == DotMode::Strict {
+            return Err(BackendError::InvalidInput {
+                field: "dot_mode",
+                detail: msg,
+            });
+        }
+        tracing::warn!(adapter = %adapter, build, mode = %dot.mode, "{msg}");
+        return Ok(());
+    }
+
+    let host = match dot.host.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(h) => h,
+        None => ":", // Windows default DoT port 853 marker for Auto mode without explicit host.
+    };
+
+    let global_args: Vec<String> = build_dot_global_args()
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    if let Err(err) = run_netsh(&global_args) {
+        tracing::debug!(error = %err, "netsh global dot=yes returned non-zero (may already be set)");
+    }
+
+    for server in servers {
+        let add_args = if host == ":" {
+            vec![
+                "dnsclient".to_owned(),
+                "add".to_owned(),
+                "encryption".to_owned(),
+                format!("server={server}"),
+                "dothost=:".to_owned(),
+                "autoupgrade=yes".to_owned(),
+                "udpfallback=yes".to_owned(),
+            ]
+        } else {
+            build_dot_encryption_args("add", *server, host, dot.mode)?
+        };
+        if let Err(add_err) = run_netsh(&add_args) {
+            tracing::debug!(server = %server, error = %add_err, "add encryption failed; trying set");
+            let set_args = if host == ":" {
+                vec![
+                    "dnsclient".to_owned(),
+                    "set".to_owned(),
+                    "encryption".to_owned(),
+                    format!("server={server}"),
+                    "dothost=:".to_owned(),
+                    "autoupgrade=yes".to_owned(),
+                    "udpfallback=yes".to_owned(),
+                ]
+            } else {
+                build_dot_encryption_args("set", *server, host, dot.mode)?
+            };
+            run_netsh(&set_args).map_err(|err| BackendError::InvalidInput {
+                field: "dot_apply",
+                detail: format!("failed to configure DoT for {server} on {adapter}: {err}"),
+            })?;
+        }
     }
 
     Ok(())
@@ -329,6 +624,124 @@ fn attempt_ipv4_rollback(guid: GUID, adapter: &AdapterId, previous: &DnsFamilyCo
             error = %rollback_err,
             "failed to roll back IPv4 DNS settings after IPv6 update failed"
         ),
+    }
+}
+
+fn apply_nameservers_with_doh(
+    guid: GUID,
+    adapter: &AdapterId,
+    base_flags: u64,
+    nameservers: &str,
+    server_count: usize,
+    doh: &DohSettings,
+    family_label: &'static str,
+) -> Result<(), BackendError> {
+    if doh.mode == DohMode::Off || server_count == 0 {
+        return apply_raw_nameservers(guid, adapter, base_flags, nameservers, family_label);
+    }
+
+    let mut wide_ns = str_to_utf16_nul(nameservers, "NameServer")?;
+    let mut wide_template = match &doh.template {
+        Some(url) if !url.trim().is_empty() => Some(str_to_utf16_nul(url.trim(), "DohTemplate")?),
+        _ => None,
+    };
+    let doh_flags = doh_flags_for_mode(doh.mode);
+
+    let mut doh_entries: Vec<DNS_DOH_SERVER_SETTINGS> = (0..server_count)
+        .map(|_| DNS_DOH_SERVER_SETTINGS {
+            Template: wide_template
+                .as_mut()
+                .map(|buf| PWSTR(buf.as_mut_ptr()))
+                .unwrap_or(PWSTR::null()),
+            Flags: doh_flags,
+        })
+        .collect();
+    let mut props: Vec<DNS_SERVER_PROPERTY> = doh_entries
+        .iter_mut()
+        .enumerate()
+        .map(|(idx, entry)| DNS_SERVER_PROPERTY {
+            Version: DNS_SERVER_PROPERTY_VERSION1,
+            ServerIndex: idx as u32,
+            Type: DnsServerDohProperty,
+            Property: DNS_SERVER_PROPERTY_TYPES {
+                DohSettings: entry as *mut DNS_DOH_SERVER_SETTINGS,
+            },
+        })
+        .collect();
+
+    let settings3 = DNS_INTERFACE_SETTINGS3 {
+        Version: DNS_INTERFACE_SETTINGS_VERSION3,
+        Flags: base_flags | u64::from(DNS_SETTING_DOH),
+        NameServer: PWSTR(wide_ns.as_mut_ptr()),
+        cServerProperties: props.len() as u32,
+        ServerProperties: props.as_mut_ptr(),
+        ..DNS_INTERFACE_SETTINGS3::default()
+    };
+
+    // SAFETY: `settings3`, `wide_ns`, `wide_template`, `doh_entries`, and `props`
+    // all remain live and unmoved for the entire synchronous Win32 call.
+    let status = unsafe {
+        SetInterfaceDnsSettings(
+            guid,
+            (&settings3 as *const DNS_INTERFACE_SETTINGS3).cast::<DNS_INTERFACE_SETTINGS>(),
+        )
+    };
+    if status == NO_ERROR {
+        return Ok(());
+    }
+
+    if status.0 == WIN32_ERROR_NOT_SUPPORTED || status.0 == WIN32_ERROR_INVALID_PARAMETER {
+        if doh.mode == DohMode::Strict {
+            return Err(BackendError::from_win32(
+                "SetInterfaceDnsSettings(DoH)",
+                format!("{adapter} ({family_label})"),
+                status.0,
+                "Strict DoH is not supported on this Windows build; refusing to fall back to plaintext DNS",
+            ));
+        }
+        tracing::warn!(
+            adapter = %adapter,
+            family = family_label,
+            code = status.0,
+            mode = %doh.mode,
+            "Windows build rejected DNS_INTERFACE_SETTINGS3 DoH settings; falling back to plain DNS"
+        );
+        return apply_raw_nameservers(guid, adapter, base_flags, nameservers, family_label);
+    }
+
+    Err(BackendError::from_win32(
+        "SetInterfaceDnsSettings(DoH)",
+        format!("{adapter} ({family_label})"),
+        status.0,
+        "failed to apply per-interface DNS + DoH settings",
+    ))
+}
+
+/// Converts a [`DohMode`] into Win32 `DNS_DOH_SERVER_SETTINGS_*` flags.
+pub const fn doh_flags_for_mode(mode: DohMode) -> u64 {
+    match mode {
+        DohMode::Off => 0,
+        DohMode::Auto => DNS_DOH_SERVER_SETTINGS_ENABLE_AUTO as u64,
+        DohMode::AutoFallback => {
+            (DNS_DOH_SERVER_SETTINGS_ENABLE | DNS_DOH_SERVER_SETTINGS_FALLBACK_TO_UDP) as u64
+        }
+        DohMode::Strict => DNS_DOH_SERVER_SETTINGS_ENABLE as u64,
+    }
+}
+
+/// Maps Win32 `DNS_DOH_SERVER_SETTINGS_*` flags back into a [`DohMode`].
+pub const fn doh_mode_from_flags(flags: u64) -> DohMode {
+    let f = flags as u32;
+    if (f & DNS_DOH_SERVER_SETTINGS_ENABLE) != 0 {
+        if (f & DNS_DOH_SERVER_SETTINGS_FALLBACK_TO_UDP) != 0 {
+            DohMode::AutoFallback
+        } else {
+            DohMode::Strict
+        }
+    } else if (f & DNS_DOH_SERVER_SETTINGS_ENABLE_AUTO) != 0 {
+        DohMode::Auto
+    } else {
+        DohMode::Off
     }
 }
 
@@ -602,6 +1015,79 @@ mod tests {
         assert_eq!(
             format_ipv6_list(&[Ipv6Addr::new(0x2620, 0xfe, 0, 0, 0, 0, 0, 0xfe)]),
             "2620:fe::fe"
+        );
+    }
+
+    #[test]
+    fn doh_flags_roundtrip_all_modes() {
+        for mode in [
+            DohMode::Off,
+            DohMode::Auto,
+            DohMode::AutoFallback,
+            DohMode::Strict,
+        ] {
+            let flags = doh_flags_for_mode(mode);
+            assert_eq!(doh_mode_from_flags(flags), mode);
+        }
+    }
+
+    #[test]
+    fn dot_build_gate_and_netsh_args_validate_strictly() {
+        assert!(!is_dot_supported(
+            22_631,
+            "Usage: add encryption [dohtemplate=]"
+        ));
+        assert!(!is_dot_supported(
+            26_100,
+            "Usage: add encryption [dohtemplate=]"
+        ));
+        assert!(is_dot_supported(
+            26_100,
+            "Usage: add encryption [server=] [dothost=] [autoupgrade=] [udpfallback=]"
+        ));
+
+        assert_eq!(
+            build_dot_global_args(),
+            ["dnsclient", "add", "global", "dot=yes"]
+        );
+
+        let args = build_dot_encryption_args(
+            "add",
+            IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+            "one.one.one.one",
+            DotMode::Strict,
+        )
+        .unwrap();
+        assert_eq!(
+            args,
+            vec![
+                "dnsclient",
+                "add",
+                "encryption",
+                "server=1.1.1.1",
+                "dothost=one.one.one.one:853",
+                "autoupgrade=yes",
+                "udpfallback=no",
+            ]
+        );
+        assert!(
+            build_dot_encryption_args(
+                "add",
+                IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+                "one.one.one.one; calc",
+                DotMode::Strict,
+            )
+            .is_err()
+        );
+        assert_eq!(
+            build_dot_delete_args(IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9))),
+            vec![
+                "dnsclient",
+                "delete",
+                "encryption",
+                "server=9.9.9.9",
+                "protocol=dot",
+            ]
         );
     }
 }

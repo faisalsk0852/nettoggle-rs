@@ -138,10 +138,11 @@ impl NetworkBackend for Win32AdapterBackend {
     fn reset_adapter(
         &self,
         _adapter: &AdapterId,
+        _restart_wait_ms: u64,
         _revert_timeout_secs: Option<u64>,
     ) -> Result<(), BackendError> {
         Err(BackendError::NotImplemented {
-            feature: "individual adapter reset",
+            feature: "individual adapter restart",
             phase: 4,
         })
     }

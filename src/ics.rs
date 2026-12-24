@@ -141,9 +141,10 @@ impl NetworkBackend for Win32NetworkBackend {
     fn reset_adapter(
         &self,
         adapter: &AdapterId,
+        restart_wait_ms: u64,
         revert_timeout_secs: Option<u64>,
     ) -> Result<(), BackendError> {
-        crate::system::bounce_adapter_with_recovery(adapter, revert_timeout_secs)
+        crate::system::bounce_adapter_with_recovery(adapter, restart_wait_ms, revert_timeout_secs)
     }
 }
 
