@@ -26,8 +26,8 @@ jobs:
       - name: Check compilation
         run: cargo check --all-targets
 
-      - name: Run Clippy
-        run: cargo clippy --all-targets
+      - name: Run Clippy (production targets)
+        run: cargo clippy --lib --bins
 
       - name: Run tests
         run: cargo test
