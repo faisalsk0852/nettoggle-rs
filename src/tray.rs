@@ -34,7 +34,7 @@ use windows::core::{GUID, PCWSTR};
 use crate::adapters::{DEFAULT_EVENT_CHANNEL_CAPACITY, LinkChangeMonitor, str_to_utf16_nul};
 use crate::config::{
     AppConfig, MAX_DEBOUNCE_MS, MAX_RESTART_WAIT_MS, MIN_DEBOUNCE_MS, MIN_RESTART_WAIT_MS,
-    default_config_path,
+    default_config_path, normalize_profile_key,
 };
 use crate::dns_ping::{DEFAULT_DNS_PING_TIMEOUT, test_profile_latency};
 use crate::gui::{DashboardState, DashboardWindow, GuiCommand, GuiCommandQueue, WM_GUI_COMMAND};
@@ -49,7 +49,7 @@ use crate::system::{
 };
 use crate::traits::{
     AdapterDnsConfig, AdapterInfo, BackendError, DnsFamilyConfig, EventDebouncer, IcsState,
-    NetworkBackend, OperationalStatus, format_link_speed, select_primary_adapter,
+    NetworkBackend, OperationalStatus, format_link_speed, normalize_guid, select_primary_adapter,
 };
 use crate::updater::{
     ReleaseInfo, UpdateCheckResult, UpdateUiState, check_for_update, download_and_install_update,
@@ -856,6 +856,66 @@ fn handle_gui_command(rt: &mut TrayRuntime, cmd: GuiCommand) {
                 }
             }
         }
+        GuiCommand::SaveAndApplyProfile {
+            key,
+            display_name,
+            mode,
+            ipv4,
+            ipv6,
+            doh_mode,
+            doh_template,
+            dot_mode,
+            dot_host,
+            target_guid,
+        } => {
+            let mut next = rt.config.clone();
+            match next
+                .upsert_profile(
+                    &key,
+                    &display_name,
+                    &mode,
+                    &ipv4,
+                    &ipv6,
+                    doh_mode,
+                    &doh_template,
+                    dot_mode,
+                    &dot_host,
+                )
+                .and_then(|norm_key| next.save_atomic(&rt.config_path).map(|()| norm_key))
+            {
+                Ok(norm_key) => {
+                    rt.config = next;
+                    refresh_all(rt, false);
+                    if target_guid.trim().is_empty() {
+                        let msg =
+                            format!("Saved `{norm_key}`, but no adapter is selected to apply it.");
+                        append_tray_log(&rt.log_dir, "INFO", &msg);
+                        rt.dashboard.set_feedback(&msg);
+                    } else {
+                        let adapter_name = rt
+                            .last_adapters
+                            .iter()
+                            .find(|a| a.id.guid == target_guid)
+                            .map(|a| a.friendly_name.clone())
+                            .unwrap_or_else(|| target_guid.clone());
+                        let msg = format!("Saved `{norm_key}`. Applying to {adapter_name}…");
+                        append_tray_log(&rt.log_dir, "INFO", &msg);
+                        rt.dashboard.set_feedback(&msg);
+                        dispatch_action(
+                            rt,
+                            TrayAction::ApplyDns {
+                                guid: target_guid,
+                                profile: norm_key,
+                            },
+                        );
+                    }
+                }
+                Err(err) => {
+                    rt.dashboard
+                        .set_feedback(&format!("Could not save profile: {err}"));
+                }
+            }
+        }
         GuiCommand::DeleteProfile { key } => {
             let mut next = rt.config.clone();
             match next
@@ -1250,14 +1310,14 @@ fn dispatch_action(rt: &mut TrayRuntime, action: TrayAction) {
         }
         TrayAction::CheckForUpdates => spawn_update_check_worker(rt),
         TrayAction::ResetAdapter { guid } => {
-            let is_active_uplink = rt
-                .last_adapters
-                .iter()
-                .find(|a| a.id.guid == guid)
-                .is_some_and(|a| a.has_default_route);
+            let adapter = rt.last_adapters.iter().find(|a| a.id.guid == guid);
+            let is_active_uplink = adapter.is_some_and(|a| a.has_default_route);
+            let friendly = adapter
+                .map(|a| a.friendly_name.clone())
+                .unwrap_or_else(|| "Unknown adapter".to_owned());
             if is_active_uplink
                 && rt.config.general.confirm_active_uplink_reset
-                && !confirm_active_uplink_reset(rt.hwnd, &guid)
+                && !confirm_active_uplink_reset(rt.hwnd, &friendly, &guid)
             {
                 return;
             }
@@ -1267,11 +1327,11 @@ fn dispatch_action(rt: &mut TrayRuntime, action: TrayAction) {
     }
 }
 
-fn confirm_active_uplink_reset(hwnd: NotifyHwnd, guid: &str) -> bool {
+fn confirm_active_uplink_reset(hwnd: NotifyHwnd, friendly_name: &str, guid: &str) -> bool {
     let text = format!(
-        "This adapter ({guid}) carries the active default route.\n\nResetting it will temporarily interrupt network connectivity. Continue?"
+        "This will drop your active default route (internet connection).\n\nAdapter: {friendly_name}\nGUID: {guid}\n\nContinue restarting this adapter?"
     );
-    let caption = "Confirm Active Uplink Reset";
+    let caption = "Confirm Active Uplink Restart";
     let (Ok(w_text), Ok(w_cap)) = (
         str_to_utf16_nul(&text, "dialog_text"),
         str_to_utf16_nul(caption, "dialog_caption"),
@@ -1303,7 +1363,7 @@ fn spawn_mutation_worker(rt: &TrayRuntime, action: TrayAction, confirm_uplink: b
         .spawn(move || {
             let launched_elevated = !is_process_elevated();
             let outcome = if launched_elevated {
-                run_elevated_action(&action, confirm_uplink, &snapshot_path)
+                run_elevated_action(&action, confirm_uplink)
             } else {
                 run_direct_action(backend.as_ref(), &config, &snapshot_path, &action)
             };
@@ -1470,22 +1530,27 @@ fn spawn_update_install_worker(rt: &TrayRuntime, release: ReleaseInfo) {
         });
 }
 
-fn run_elevated_action(
+/// Builds and strictly validates fixed CLI arguments for UAC-elevated helper execution.
+///
+/// Never forwards caller-supplied filesystem paths across the elevation boundary; the
+/// elevated process resolves `%APPDATA%\NetToggle\snapshots\` itself.
+pub fn build_elevated_action_args(
     action: &TrayAction,
     confirm_uplink: bool,
-    snapshot_path: &Path,
-) -> Result<String, BackendError> {
-    let snap_str = snapshot_path.to_string_lossy().into_owned();
-    let args: Vec<String> = match action {
-        TrayAction::ApplyDns { guid, profile } => vec![
-            "--snapshot-path".to_owned(),
-            snap_str,
-            "--apply-dns".to_owned(),
-            guid.clone(),
-            profile.clone(),
-        ],
+) -> Result<Option<Vec<String>>, BackendError> {
+    let args = match action {
+        TrayAction::ApplyDns { guid, profile } => {
+            let norm_guid = normalize_guid(guid)?;
+            let norm_profile =
+                normalize_profile_key(profile).map_err(|err| BackendError::InvalidInput {
+                    field: "profile",
+                    detail: err.to_string(),
+                })?;
+            vec!["--apply-dns".to_owned(), norm_guid, norm_profile]
+        }
         TrayAction::ResetAdapter { guid } => {
-            let mut v = vec!["--reset-adapter".to_owned(), guid.clone()];
+            let norm_guid = normalize_guid(guid)?;
+            let mut v = vec!["--reset-adapter".to_owned(), norm_guid];
             if confirm_uplink {
                 v.push("--confirm-active-uplink".to_owned());
             }
@@ -1494,33 +1559,34 @@ fn run_elevated_action(
         TrayAction::EnableIcs {
             public_guid,
             private_guid,
-        } => vec![
-            "--snapshot-path".to_owned(),
-            snap_str,
-            "--ics-enable".to_owned(),
-            public_guid.clone(),
-            private_guid.clone(),
-        ],
-        TrayAction::DisableIcs => vec![
-            "--snapshot-path".to_owned(),
-            snap_str,
-            "--ics-disable".to_owned(),
-        ],
+        } => {
+            let norm_pub = normalize_guid(public_guid)?;
+            let norm_priv = normalize_guid(private_guid)?;
+            if norm_pub == norm_priv {
+                return Err(BackendError::InvalidInput {
+                    field: "ics_adapters",
+                    detail: "public and private adapters must be distinct".to_owned(),
+                });
+            }
+            vec!["--ics-enable".to_owned(), norm_pub, norm_priv]
+        }
+        TrayAction::DisableIcs => vec!["--ics-disable".to_owned()],
         TrayAction::FlushDns => vec!["--flush-dns".to_owned()],
-        TrayAction::RestoreSnapshot => vec!["--restore-snapshot".to_owned(), snap_str],
-        TrayAction::RestoreInitialSnapshot => vec![
-            "--snapshot-path".to_owned(),
-            snap_str,
-            "--restore-initial".to_owned(),
-        ],
+        TrayAction::RestoreSnapshot => vec!["--restore-snapshot".to_owned()],
+        TrayAction::RestoreInitialSnapshot => vec!["--restore-initial".to_owned()],
         TrayAction::OpenDashboard
         | TrayAction::ReloadConfig
         | TrayAction::OpenConfig
         | TrayAction::ViewLogs
         | TrayAction::CheckForUpdates
-        | TrayAction::Quit => {
-            return Ok("No elevation needed.".to_owned());
-        }
+        | TrayAction::Quit => return Ok(None),
+    };
+    Ok(Some(args))
+}
+
+fn run_elevated_action(action: &TrayAction, confirm_uplink: bool) -> Result<String, BackendError> {
+    let Some(args) = build_elevated_action_args(action, confirm_uplink)? else {
+        return Ok("No elevation needed.".to_owned());
     };
     relaunch_elevated(&args)?;
     Ok("Applied via elevated NetToggle RS helper (approve UAC prompt if shown).".to_owned())
@@ -1857,6 +1923,66 @@ mod tests {
         assert_eq!(
             cfg.profiles.get("dhcp").unwrap().last_latency_tested_unix,
             None
+        );
+    }
+
+    #[test]
+    fn elevated_action_args_omit_paths_and_reject_bad_inputs() {
+        let dns_args = build_elevated_action_args(
+            &TrayAction::ApplyDns {
+                guid: "{11111111-2222-3333-4444-555555555551}".to_owned(),
+                profile: "CloudFlare".to_owned(),
+            },
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            dns_args,
+            vec![
+                "--apply-dns",
+                "11111111-2222-3333-4444-555555555551",
+                "cloudflare"
+            ]
+        );
+        assert!(!dns_args.iter().any(|a| a.contains("snapshot-path")));
+
+        let restore_args = build_elevated_action_args(&TrayAction::RestoreSnapshot, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(restore_args, vec!["--restore-snapshot"]);
+
+        assert!(
+            build_elevated_action_args(
+                &TrayAction::ApplyDns {
+                    guid: "not-a-guid; calc".to_owned(),
+                    profile: "cloudflare".to_owned(),
+                },
+                false
+            )
+            .is_err()
+        );
+
+        assert!(
+            build_elevated_action_args(
+                &TrayAction::ApplyDns {
+                    guid: "11111111-2222-3333-4444-555555555551".to_owned(),
+                    profile: "../evil".to_owned(),
+                },
+                false
+            )
+            .is_err()
+        );
+
+        assert!(
+            build_elevated_action_args(
+                &TrayAction::EnableIcs {
+                    public_guid: "11111111-2222-3333-4444-555555555551".to_owned(),
+                    private_guid: "11111111-2222-3333-4444-555555555551".to_owned(),
+                },
+                false
+            )
+            .is_err()
         );
     }
 }

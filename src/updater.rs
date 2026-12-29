@@ -6,8 +6,10 @@
 
 use std::fs::{self, File};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::thread;
+use std::time::Duration;
 
 use serde::Deserialize;
 use windows::Win32::Networking::WinHttp::{
@@ -24,6 +26,15 @@ use crate::adapters::str_to_utf16_nul;
 pub const GITHUB_REPO: &str = "faisalsk0852/nettoggle-rs";
 /// Expected standalone Windows executable asset name on GitHub Releases.
 pub const RELEASE_ASSET_NAME: &str = "nettoggle-rs.exe";
+/// Expected detached minisign signature asset name on GitHub Releases.
+pub const RELEASE_SIG_ASSET_NAME: &str = "nettoggle-rs.exe.minisig";
+/// Allowed GitHub release page prefix for origin verification.
+pub const EXPECTED_RELEASE_URL_PREFIX: &str =
+    "https://github.com/faisalsk0852/nettoggle-rs/releases/";
+/// Allowed GitHub release author logins for origin verification.
+const ALLOWED_RELEASE_AUTHORS: &[&str] = &["faisalsk0852", "github-actions[bot]"];
+/// Optional embedded minisign Ed25519 public key (set when release signing is enabled).
+pub const EMBEDDED_MINISIGN_PUBKEY: Option<&str> = None;
 /// GitHub Releases latest API endpoint.
 const LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/faisalsk0852/nettoggle-rs/releases/latest";
@@ -56,6 +67,10 @@ pub struct ReleaseInfo {
     pub asset_size: Option<u64>,
     /// Expected lowercase hex SHA-256 digest, if published in release metadata or notes.
     pub asset_sha256: Option<String>,
+    /// Direct HTTPS download URL for the detached `.minisig` signature, if attached.
+    pub minisig_url: Option<String>,
+    /// GitHub login of the release author, when included in the API response.
+    pub author_login: Option<String>,
 }
 
 /// Outcome of checking GitHub Releases against the running version.
@@ -97,10 +112,17 @@ pub enum UpdateUiState {
 }
 
 #[derive(Debug, Deserialize)]
+struct GithubAuthorJson {
+    login: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct GithubReleaseJson {
     tag_name: String,
     #[serde(default)]
     html_url: String,
+    #[serde(default)]
+    author: Option<GithubAuthorJson>,
     #[serde(default)]
     body: Option<String>,
     #[serde(default)]
@@ -200,6 +222,19 @@ pub fn parse_latest_release_json(
         });
     }
 
+    if !release.html_url.is_empty() && !is_trusted_release_url(&release.html_url) {
+        return Err(format!(
+            "refusing release from untrusted URL `{}`",
+            release.html_url
+        ));
+    }
+    let author_login = release.author.map(|a| a.login);
+    if let Some(ref login) = author_login
+        && !is_trusted_release_author(login)
+    {
+        return Err(format!("refusing release authored by `{login}`"));
+    }
+
     let asset = release
         .assets
         .iter()
@@ -209,6 +244,17 @@ pub fn parse_latest_release_json(
             // Validate download URL strictly before storing it.
             let _ = parse_allowed_https_url(&a.browser_download_url)?;
             Some(a.browser_download_url.clone())
+        }
+        None => None,
+    };
+    let minisig_url = match release
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(RELEASE_SIG_ASSET_NAME))
+    {
+        Some(sig) => {
+            let _ = parse_allowed_https_url(&sig.browser_download_url)?;
+            Some(sig.browser_download_url.clone())
         }
         None => None,
     };
@@ -224,7 +270,76 @@ pub fn parse_latest_release_json(
         asset_url,
         asset_size: asset.and_then(|a| a.size),
         asset_sha256,
+        minisig_url,
+        author_login,
     }))
+}
+
+/// Returns `true` when `url` points to a release page inside the official repository.
+pub fn is_trusted_release_url(url: &str) -> bool {
+    url.trim()
+        .to_ascii_lowercase()
+        .starts_with(&EXPECTED_RELEASE_URL_PREFIX.to_ascii_lowercase())
+}
+
+/// Returns `true` when `login` matches an expected publisher account for this repository.
+pub fn is_trusted_release_author(login: &str) -> bool {
+    let trimmed = login.trim();
+    ALLOWED_RELEASE_AUTHORS
+        .iter()
+        .any(|allowed| trimmed.eq_ignore_ascii_case(allowed))
+}
+
+/// Enforces the detached `minisign` signature gate before replacing the executable.
+///
+/// When [`EMBEDDED_MINISIGN_PUBKEY`] is configured (`Some`), this fails closed if a
+/// `.minisig` asset is missing or until Ed25519 verification completes. When unset (`None`),
+/// logs a warning so the caller knows authenticity relies on HTTPS, repo origin metadata,
+/// and SHA-256 digest matching.
+pub fn verify_minisign_gate(pubkey: Option<&str>, sig_url: Option<&str>) -> Result<(), String> {
+    match pubkey {
+        Some(pk) if !pk.trim().is_empty() => match sig_url {
+            Some(_) => Err(
+                "detached minisign signature asset is present, but Ed25519 signature verification is not yet wired into this build"
+                    .to_owned(),
+            ),
+            None => Err(format!(
+                "refusing unsigned update: `{RELEASE_SIG_ASSET_NAME}` is missing while a signing key is configured"
+            )),
+        },
+        _ => {
+            tracing::warn!(
+                "detached minisign public key is not configured; relying on HTTPS, repository origin check, and SHA-256"
+            );
+            Ok(())
+        }
+    }
+}
+
+/// Restores `old_path` back over `current_exe` after a failed swap or immediate relaunch crash.
+pub fn rollback_binary_swap(current_exe: &Path, old_path: &Path) -> Result<(), String> {
+    if !old_path.exists() {
+        return Err(format!(
+            "cannot roll back update: backup `{}` is missing",
+            old_path.display()
+        ));
+    }
+    let failed_path = current_exe.with_extension("exe.failed");
+    if current_exe.exists() {
+        let _ = fs::remove_file(&failed_path);
+        fs::rename(current_exe, &failed_path).map_err(|err| {
+            format!(
+                "failed to move crashed binary `{}` aside during rollback: {err}",
+                current_exe.display()
+            )
+        })?;
+    }
+    fs::rename(old_path, current_exe).map_err(|err| {
+        format!(
+            "failed to restore previous binary `{}`: {err}",
+            old_path.display()
+        )
+    })
 }
 
 /// Parses an HTTPS URL and ensures its host is on the GitHub release allow-list.
@@ -280,6 +395,19 @@ pub fn download_and_install_update(
             release.tag
         )
     })?;
+    if !release.html_url.is_empty() && !is_trusted_release_url(&release.html_url) {
+        return Err(format!(
+            "refusing untrusted release URL `{}`",
+            release.html_url
+        ));
+    }
+    if let Some(ref login) = release.author_login
+        && !is_trusted_release_author(login)
+    {
+        return Err(format!("refusing release authored by `{login}`"));
+    }
+    verify_minisign_gate(EMBEDDED_MINISIGN_PUBKEY, release.minisig_url.as_deref())?;
+
     let current_exe = std::env::current_exe()
         .map_err(|err| format!("could not locate current executable: {err}"))?;
     let dir = current_exe
@@ -339,13 +467,42 @@ pub fn download_and_install_update(
         return Err(format!("failed to install updated binary: {err}"));
     }
 
-    // Relaunch the newly installed executable detached.
-    let _ = Command::new(&current_exe).spawn().map_err(|err| {
-        format!(
-            "update installed at `{}` but automatic relaunch failed: {err}",
-            current_exe.display()
-        )
-    })?;
+    // Relaunch the newly installed executable with `--post-update` so it waits briefly for
+    // our single-instance mutex to clear instead of exiting early.
+    let mut child = match Command::new(&current_exe).arg("--post-update").spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            let rb = rollback_binary_swap(&current_exe, &old_path);
+            let rb_note = match rb {
+                Ok(()) => "previous binary restored".to_owned(),
+                Err(rb_err) => format!("rollback failed: {rb_err}"),
+            };
+            return Err(format!(
+                "failed to relaunch `{}` ({rb_note}): {err}",
+                current_exe.display()
+            ));
+        }
+    };
+
+    // Guard against immediate startup crashes by checking exit status for ~1.2 seconds.
+    for _ in 0..12 {
+        thread::sleep(Duration::from_millis(100));
+        match child.try_wait() {
+            Ok(Some(status)) if !status.success() => {
+                let rb = rollback_binary_swap(&current_exe, &old_path);
+                let rb_note = match rb {
+                    Ok(()) => "rolled back to previous executable".to_owned(),
+                    Err(rb_err) => format!("rollback failed: {rb_err}"),
+                };
+                return Err(format!(
+                    "updated binary exited immediately with {status}; {rb_note}"
+                ));
+            }
+            Ok(Some(_)) => break,
+            Ok(None) => {}
+            Err(_) => break,
+        }
+    }
 
     Ok(current_exe)
 }
@@ -718,5 +875,82 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn rejects_untrusted_release_url_and_author() {
+        let bad_url = r#"{
+            "tag_name": "v0.3.0",
+            "html_url": "https://github.com/evil/nettoggle-rs/releases/tag/v0.3.0",
+            "assets": []
+        }"#;
+        assert!(parse_latest_release_json(bad_url, "0.2.1").is_err());
+
+        let bad_author = r#"{
+            "tag_name": "v0.3.0",
+            "html_url": "https://github.com/faisalsk0852/nettoggle-rs/releases/tag/v0.3.0",
+            "author": { "login": "compromised-user" },
+            "assets": []
+        }"#;
+        assert!(parse_latest_release_json(bad_author, "0.2.1").is_err());
+
+        let good_bot = r#"{
+            "tag_name": "v0.3.0",
+            "html_url": "https://github.com/faisalsk0852/nettoggle-rs/releases/tag/v0.3.0",
+            "author": { "login": "github-actions[bot]" },
+            "assets": [
+                {
+                    "name": "nettoggle-rs.exe.minisig",
+                    "browser_download_url": "https://github.com/faisalsk0852/nettoggle-rs/releases/download/v0.3.0/nettoggle-rs.exe.minisig"
+                }
+            ]
+        }"#;
+        match parse_latest_release_json(good_bot, "0.2.1").unwrap() {
+            UpdateCheckResult::Available(info) => {
+                assert_eq!(info.author_login.as_deref(), Some("github-actions[bot]"));
+                assert!(info.minisig_url.is_some());
+            }
+            UpdateCheckResult::UpToDate { .. } => panic!("expected available"),
+        }
+    }
+
+    #[test]
+    fn minisign_gate_fails_closed_when_key_configured() {
+        assert!(verify_minisign_gate(None, None).is_ok());
+        assert!(
+            verify_minisign_gate(
+                Some("RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3"),
+                None
+            )
+            .is_err()
+        );
+        assert!(verify_minisign_gate(
+            Some("RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3"),
+            Some("https://github.com/faisalsk0852/nettoggle-rs/releases/download/v0.3.0/nettoggle-rs.exe.minisig")
+        ).is_err());
+    }
+
+    #[test]
+    fn rollback_binary_swap_restores_old_executable() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("nettoggle_rollback_{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        let cur = dir.join("nettoggle-rs.exe");
+        let old = dir.join("nettoggle-rs.exe.old");
+        fs::write(&cur, b"broken-new").unwrap();
+        fs::write(&old, b"good-old").unwrap();
+
+        rollback_binary_swap(&cur, &old).unwrap();
+        assert_eq!(fs::read(&cur).unwrap(), b"good-old");
+        assert!(!old.exists());
+        assert_eq!(
+            fs::read(dir.join("nettoggle-rs.exe.failed")).unwrap(),
+            b"broken-new"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

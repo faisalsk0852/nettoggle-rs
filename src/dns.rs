@@ -25,6 +25,7 @@ use windows::core::{GUID, PCSTR, PCWSTR, PWSTR};
 
 use crate::adapters::{Win32AdapterBackend, pwstr_to_string, str_to_utf16_nul};
 use crate::config::normalize_dot_host;
+use crate::dns_ping::{BootstrapOutcome, DEFAULT_BOOTSTRAP_TIMEOUT, preflight_bootstrap_check};
 use crate::traits::{
     AdapterDnsConfig, AdapterId, AdapterInfo, BackendError, DnsFamilyConfig, DnsProfile, DohMode,
     DohSettings, DotMode, DotSettings, IcsState, NetworkBackend,
@@ -109,6 +110,38 @@ impl NetworkBackend for Win32DnsBackend {
             target = ?target,
             "applying DNS profile"
         );
+        if target.doh.mode == DohMode::Strict {
+            let mut bootstrap_servers = Vec::new();
+            if let DnsFamilyConfig::Static { servers } = &target.ipv4 {
+                bootstrap_servers.extend(servers.iter().copied().map(IpAddr::V4));
+            }
+            if let DnsFamilyConfig::Static { servers } = &target.ipv6 {
+                bootstrap_servers.extend(servers.iter().copied().map(IpAddr::V6));
+            }
+            match preflight_bootstrap_check(&bootstrap_servers, DEFAULT_BOOTSTRAP_TIMEOUT) {
+                BootstrapOutcome::DirectDnsReachable => {
+                    tracing::debug!(
+                        profile = %profile.name,
+                        "Strict DoH bootstrap pre-flight: direct UDP/53 reachable"
+                    );
+                }
+                BootstrapOutcome::HttpsPortReachableOnly => {
+                    tracing::warn!(
+                        profile = %profile.name,
+                        "Strict DoH bootstrap pre-flight: UDP/53 did not reply, but TCP/443 is reachable; proceeding with DoH"
+                    );
+                }
+                BootstrapOutcome::Unreachable => {
+                    return Err(BackendError::InvalidInput {
+                        field: "doh_bootstrap",
+                        detail: format!(
+                            "None of the target resolver IPs for `{}` answered UDP/53 or TCP/443. Windows resolves the DoH hostname via the current resolver before switching — verify connectivity or pick a reachable resolver.",
+                            profile.name
+                        ),
+                    });
+                }
+            }
+        }
         set_interface_dns_config(adapter, &target, Some(&previous))
     }
 

@@ -118,6 +118,9 @@ pub struct ProfileSpec {
     /// Optional Windows 11 24H2+ native DoT (`netsh dnsclient`) settings.
     #[serde(default)]
     pub dot: DotSettings,
+    /// Optional category label for grouping/filtering (e.g. `Ad-Block`, `Family`, `General`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
     /// Most recent measured DNS query round-trip latency in milliseconds (`None` if untested).
     #[serde(default)]
     pub last_latency_ms: Option<u32>,
@@ -191,6 +194,8 @@ struct RawProfile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dot_host: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     last_latency_ms: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_latency_tested_unix: Option<u64>,
@@ -214,6 +219,7 @@ impl Default for AppConfig {
                 config: DnsConfig::Dhcp,
                 doh: DohSettings::default(),
                 dot: DotSettings::default(),
+                category: None,
                 last_latency_ms: None,
                 last_latency_tested_unix: None,
             },
@@ -237,6 +243,7 @@ impl Default for AppConfig {
                     mode: DotMode::Off,
                     host: Some("one.one.one.one".to_owned()),
                 },
+                category: None,
                 last_latency_ms: None,
                 last_latency_tested_unix: None,
             },
@@ -260,6 +267,7 @@ impl Default for AppConfig {
                     mode: DotMode::Off,
                     host: Some("dns.quad9.net".to_owned()),
                 },
+                category: None,
                 last_latency_ms: None,
                 last_latency_tested_unix: None,
             },
@@ -283,6 +291,7 @@ impl Default for AppConfig {
                     mode: DotMode::Off,
                     host: Some("dns.google".to_owned()),
                 },
+                category: None,
                 last_latency_ms: None,
                 last_latency_tested_unix: None,
             },
@@ -356,6 +365,7 @@ impl AppConfig {
                     doh_template: None,
                     dot_mode: DotMode::Off,
                     dot_host: None,
+                    category: spec.category.clone(),
                     last_latency_ms: spec.last_latency_ms,
                     last_latency_tested_unix: spec.last_latency_tested_unix,
                 },
@@ -368,6 +378,7 @@ impl AppConfig {
                     doh_template: spec.doh.template.clone(),
                     dot_mode: spec.dot.mode,
                     dot_host: spec.dot.host.clone(),
+                    category: spec.category.clone(),
                     last_latency_ms: spec.last_latency_ms,
                     last_latency_tested_unix: spec.last_latency_tested_unix,
                 },
@@ -458,6 +469,7 @@ impl AppConfig {
         dot_host_raw: &str,
     ) -> Result<String, ConfigError> {
         let key = normalize_profile_key(raw_key)?;
+        let prev_category = self.profiles.get(&key).and_then(|p| p.category.clone());
         let prev_latency = self
             .profiles
             .get(&key)
@@ -487,6 +499,7 @@ impl AppConfig {
             doh_template,
             dot_mode,
             dot_host,
+            category: prev_category,
             last_latency_ms: prev_latency.and_then(|(ms, _)| ms),
             last_latency_tested_unix: prev_latency.and_then(|(_, ts)| ts),
         };
@@ -732,15 +745,145 @@ fn validate_profile(key: &str, raw: RawProfile) -> Result<ProfileSpec, ConfigErr
 
     let doh = validate_doh(key, &config, raw.doh_mode, raw.doh_template.as_deref())?;
     let dot = validate_dot(key, &config, raw.dot_mode, raw.dot_host.as_deref())?;
+    let category = raw
+        .category
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
 
     Ok(ProfileSpec {
         display_name,
         config,
         doh,
         dot,
+        category,
         last_latency_ms: raw.last_latency_ms,
         last_latency_tested_unix: raw.last_latency_tested_unix,
     })
+}
+
+/// Filter category identifiers used in the DNS Profiles UI.
+pub const PROFILE_CATEGORIES: &[&str] = &["All", "Ad-Block", "Family", "Encrypted", "Custom"];
+
+/// Infers a clean display category for a DNS profile when no explicit category is configured.
+pub fn infer_profile_category(
+    key: &str,
+    display_name: &str,
+    config: &DnsConfig,
+    doh: &DohSettings,
+    dot: &DotSettings,
+) -> &'static str {
+    match config {
+        DnsConfig::Dhcp => "DHCP",
+        DnsConfig::Static { ipv4, ipv6 } => {
+            let k = key.to_ascii_lowercase();
+            let d = display_name.to_ascii_lowercase();
+            let has_text = |needle: &str| k.contains(needle) || d.contains(needle);
+            let is_local = (!ipv4.is_empty()
+                && ipv4
+                    .iter()
+                    .all(|ip| ip.is_private() || ip.is_loopback() || ip.is_link_local()))
+                || (!ipv6.is_empty()
+                    && ipv4.is_empty()
+                    && ipv6
+                        .iter()
+                        .all(|ip| ip.is_loopback() || ip.is_unique_local()));
+            if is_local || has_text("local") || has_text("pihole") || has_text("pi-hole") {
+                "Local"
+            } else if has_text("family") || has_text("adult") || has_text("kids") {
+                "Family"
+            } else if has_text("adguard")
+                || has_text("ad-block")
+                || has_text("adblock")
+                || has_text("ads")
+                || has_text("nextdns")
+                || has_text("controld")
+            {
+                "Ad-Block"
+            } else if has_text("mix") {
+                "Custom"
+            } else if doh.mode != DohMode::Off || dot.mode != DotMode::Off {
+                "Encrypted"
+            } else if has_text("cloudflare")
+                || has_text("google")
+                || has_text("quad9")
+                || has_text("opendns")
+            {
+                "General"
+            } else {
+                "Custom"
+            }
+        }
+    }
+}
+
+/// Returns the effective display category for a profile (explicit override if set, else inferred).
+pub fn profile_category<'a>(key: &str, spec: &'a ProfileSpec) -> &'a str {
+    if let Some(ref cat) = spec.category
+        && !cat.trim().is_empty()
+    {
+        return cat.trim();
+    }
+    infer_profile_category(key, &spec.display_name, &spec.config, &spec.doh, &spec.dot)
+}
+
+/// Returns `true` if a profile matches the selected category filter chip.
+pub fn profile_matches_filter(key: &str, spec: &ProfileSpec, filter: &str) -> bool {
+    let f = filter.trim();
+    if f.is_empty() || f.eq_ignore_ascii_case("All") {
+        return true;
+    }
+    if f.eq_ignore_ascii_case("Encrypted") {
+        return spec.doh.mode != DohMode::Off || spec.dot.mode != DotMode::Off;
+    }
+    let cat = profile_category(key, spec);
+    if f.eq_ignore_ascii_case("Custom") {
+        return cat.eq_ignore_ascii_case("Custom") || cat.eq_ignore_ascii_case("Local");
+    }
+    cat.eq_ignore_ascii_case(f)
+}
+
+/// Combines the first DNS server from `primary` and the first from `alternate` (deduplicated).
+///
+/// If `primary` or `alternate` is DHCP, servers from that side are omitted.
+pub fn build_mixed_servers(
+    primary: &DnsConfig,
+    alternate: &DnsConfig,
+) -> (Vec<Ipv4Addr>, Vec<Ipv6Addr>) {
+    let mut ipv4 = Vec::with_capacity(2);
+    let mut ipv6 = Vec::with_capacity(2);
+    for cfg in [primary, alternate] {
+        if let DnsConfig::Static {
+            ipv4: v4s,
+            ipv6: v6s,
+        } = cfg
+        {
+            if let Some(&first_v4) = v4s.first()
+                && !ipv4.contains(&first_v4)
+            {
+                ipv4.push(first_v4);
+            }
+            if let Some(&first_v6) = v6s.first()
+                && !ipv6.contains(&first_v6)
+            {
+                ipv6.push(first_v6);
+            }
+        }
+    }
+    (ipv4, ipv6)
+}
+
+/// Swaps the first two addresses in comma/whitespace-separated IPv4 and IPv6 lists.
+pub fn swap_primary_alternate(ipv4_raw: &str, ipv6_raw: &str) -> (String, String) {
+    fn swap_list(raw: &str) -> String {
+        let mut items = split_ip_entries(raw);
+        if items.len() >= 2 {
+            items.swap(0, 1);
+        }
+        items.join(", ")
+    }
+    (swap_list(ipv4_raw), swap_list(ipv6_raw))
 }
 
 fn validate_dot(
@@ -1126,5 +1269,74 @@ mode = "dhcp"
         assert!(normalize_profile_key("bad name!").is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn infers_categories_filters_and_mixes_dns_providers() {
+        let cfg = AppConfig::default();
+        let cf = cfg.profiles.get("cloudflare").unwrap();
+        let q9 = cfg.profiles.get("quad9").unwrap();
+        let dhcp = cfg.profiles.get("dhcp").unwrap();
+        assert_eq!(profile_category("dhcp", dhcp), "DHCP");
+        assert_eq!(profile_category("cloudflare", cf), "Encrypted");
+        assert!(profile_matches_filter("cloudflare", cf, "Encrypted"));
+        assert!(!profile_matches_filter("dhcp", dhcp, "Encrypted"));
+
+        let adguard = ProfileSpec {
+            display_name: "AdGuard DNS (Ad-Blocker)".to_owned(),
+            config: DnsConfig::Static {
+                ipv4: vec![
+                    Ipv4Addr::new(94, 140, 14, 14),
+                    Ipv4Addr::new(94, 140, 15, 15),
+                ],
+                ipv6: vec![],
+            },
+            doh: DohSettings {
+                mode: DohMode::Auto,
+                template: Some("https://dns.adguard-dns.com/dns-query".to_owned()),
+            },
+            dot: DotSettings::default(),
+            category: None,
+            last_latency_ms: None,
+            last_latency_tested_unix: None,
+        };
+        assert_eq!(profile_category("adguard", &adguard), "Ad-Block");
+        assert!(profile_matches_filter("adguard", &adguard, "Ad-Block"));
+        assert!(profile_matches_filter("adguard", &adguard, "Encrypted"));
+
+        let local = ProfileSpec {
+            display_name: "Local Pi-hole".to_owned(),
+            config: DnsConfig::Static {
+                ipv4: vec![Ipv4Addr::new(192, 168, 1, 2)],
+                ipv6: vec![],
+            },
+            doh: DohSettings::default(),
+            dot: DotSettings::default(),
+            category: None,
+            last_latency_ms: None,
+            last_latency_tested_unix: None,
+        };
+        assert_eq!(profile_category("local-pihole", &local), "Local");
+        assert!(profile_matches_filter("local-pihole", &local, "Custom"));
+
+        let (v4, v6) = build_mixed_servers(&cf.config, &q9.config);
+        assert_eq!(
+            v4,
+            vec![Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(9, 9, 9, 9)]
+        );
+        assert_eq!(
+            v6,
+            vec![
+                Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111),
+                Ipv6Addr::new(0x2620, 0xfe, 0, 0, 0, 0, 0, 0xfe)
+            ]
+        );
+
+        let (dup_v4, _) = build_mixed_servers(&cf.config, &cf.config);
+        assert_eq!(dup_v4, vec![Ipv4Addr::new(1, 1, 1, 1)]);
+
+        let (sw4, sw6) = swap_primary_alternate("1.1.1.1, 9.9.9.9", "2606::1111, 2620::fe");
+        assert_eq!(sw4, "9.9.9.9, 1.1.1.1");
+        assert_eq!(sw6, "2620::fe, 2606::1111");
     }
 }

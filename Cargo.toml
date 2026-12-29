@@ -1,6 +1,6 @@
 [package]
 name = "nettoggle-rs"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.85"
 description = "Lightweight Windows network adapter, DNS profile, and ICS quick-toggle utility"
@@ -11,6 +11,9 @@ build = "build.rs"
 default = ["tray"]
 # Native Windows system tray icon and context menu.
 tray = ["dep:tray-icon", "dep:muda"]
+# Opt-in scaffolding for a local loopback DoQ / DoH3 stub DNS proxy (disabled by default
+# to keep the default standalone binary under 2 MB with zero extra runtime dependencies).
+encrypted-proxy = []
 full = ["tray"]
 
 [dependencies]

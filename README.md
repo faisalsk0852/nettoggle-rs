@@ -4,15 +4,15 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20(x64)-0078d4?style=flat-square)](#setup-guide-windows-10--11)
 [![Built with Rust](https://img.shields.io/badge/built%20with-Rust-orange?style=flat-square&logo=rust)](Cargo.toml)
-[![Binary Size](https://img.shields.io/badge/binary-~1.9%20MB-0f172a?style=flat-square)](https://github.com/faisalsk0852/nettoggle-rs/releases)
+[![Binary Size](https://img.shields.io/badge/binary-~2.0%20MB-0f172a?style=flat-square)](https://github.com/faisalsk0852/nettoggle-rs/releases)
 [![Downloads](https://img.shields.io/github/downloads/faisalsk0852/nettoggle-rs/total?style=flat-square&color=64748b)](https://github.com/faisalsk0852/nettoggle-rs/releases)
 
 A lightweight, single-binary Windows utility (**GUI + System Tray + CLI**) written in Rust for inspecting network adapters, switching DNS profiles, managing Internet Connection Sharing (ICS), bouncing wedged adapters, flushing DNS, and monitoring link drops.
 
-- **Single standalone executable (~1.9 MB)** — zero Electron, zero WebView2, zero external assets.
-- **Native Windows 10/11 UI** — Common Controls v6, Per-Monitor DPI v2 scaling, embedded icon, and event-driven IP Helper callbacks (`NotifyIpInterfaceChange` / `NotifyUnicastIpAddressChange`) with zero polling CPU usage.
-- **Encrypted DNS & Latency Testing (v0.2.0)** — Native Windows 11 **DoH (DNS over HTTPS)** via `DNS_INTERFACE_SETTINGS3`, **DoT (DNS over TLS)** via `netsh dnsclient` on Windows 11 24H2+ / build 26100+ (`Off`, `Auto`, `On (Fallback)`, `Strict`), plus pure-stdlib UDP/53 DNS query latency testing saved per profile.
-- **Safe & reversible** — Atomic pre-change snapshots (`last.json`), an **immutable initial backup (`initial.json`, never overwritten)**, one-click rollback, active-uplink restart confirmation with configurable delay, partial-failure ICS rollback, and full `--dry-run` support.
+- **Single standalone executable (~2.0 MB)** — zero Electron, zero WebView2, zero external assets.
+- **Native Windows 10/11 UI** — Common Controls v6, Per-Monitor DPI v2 scaling, embedded icon, WCAG 2.2 AA contrast & focus rings across owner-drawn controls, and event-driven IP Helper callbacks (`NotifyIpInterfaceChange` / `NotifyUnicastIpAddressChange`) with zero polling CPU usage.
+- **Encrypted DNS, Mixing & Validated Latency (v0.2.1)** — Native Windows 11 **DoH (DNS over HTTPS)** via `DNS_INTERFACE_SETTINGS3` (with `Strict` bootstrap reachability pre-flight), **DoT (DNS over TLS)** via `netsh dnsclient` on Windows 11 24H2+ / build 26100+ (`Off`, `Auto`, `On (Fallback)`, `Strict`), **category filters** (`All`, `Ad-Block`, `Family`, `Encrypted`, `Custom`), **sortable Ping column**, **two-step `1`/`2` provider mixing (`Mix 1/2` + `Swap 1↔2`)**, and strictly validated UDP/53 query latency testing (random TXID, sender IP+port, echoed question check, bounded retries).
+- **Hardened & reversible (v0.2.1)** — Atomic pre-change snapshots (`last.json`), an **immutable initial backup (`initial.json`, never overwritten)**, confined elevation boundary (zero caller-supplied snapshot paths across UAC), GitHub Releases updater with origin verification (`html_url` + author login), `.minisig` gate readiness, and automatic `.old` crash rollback, active-uplink default-route warning (`--dry-run` honored), and partial-failure ICS rollback.
 - **Least privilege** — Runs inspection, GUI, tray rendering, and link monitoring as a standard user; prompts for UAC elevation (`runas`) only on mutating actions.
 
 ---
@@ -24,8 +24,8 @@ Live link status, speed, IPv4/IPv6 addresses, gateways, active DNS servers, DNS 
 
 ![NetToggle RS — Network Adapters](docs/screenshots/adapters.png)
 
-### DNS Profiles (Add / Edit / Remove / DoH / DoT / Latency)
-Manage custom IPv4/IPv6 or DHCP DNS profiles right inside the GUI, configure native Windows 11 **DoH** URLs and Windows 11 24H2+ **DoT** hostnames (`netsh dnsclient`), run UDP/53 **Test Ping** / **Test All Pings** checks, and use one-click quick-fill buttons for **AdGuard Ads**, **AdGuard Family**, **Cloudflare**, **Quad9**, and **Google**.
+### DNS Profiles (Categories / Sorting / Mix 1/2 / DoH / DoT / Latency)
+Organize profiles with category filter chips (**All**, **Ad-Block**, **Family**, **Encrypted**, **Custom**), click the **PING** header to sort fastest-first, combine two providers in two clicks via **Mix 1/2** + **Swap 1↔2**, configure native Windows 11 **DoH** URLs and Windows 11 24H2+ **DoT** hostnames (`netsh dnsclient`), run UDP/53 **Test Ping** / **Test All Pings** checks, and use **Save & Apply** with explicit target adapter labeling.
 
 ![NetToggle RS — DNS Profiles](docs/screenshots/dns-profiles.png)
 
@@ -81,15 +81,17 @@ The standalone release binary is created at `target\release\nettoggle-rs.exe` (`
 
 ### Step 3 — Common tasks
 
-#### Add, edit, or remove a custom DNS profile
+#### Add, edit, mix, or remove a custom DNS profile
 1. Open the **DNS Profiles** tab.
-2. Either click a **Quick-fill** button (**AdGuard Ads**, **AdGuard Family**, **Cloudflare**, **Quad9**, **Google**), select an existing row to edit, or click **New / Clear**.
-3. Enter a **Profile Key** (lowercase letters, digits, `-`, or `_`), **Display Name**, **Mode** (`Static` or `DHCP`), comma-separated **IPv4** / optional **IPv6** servers, optional Windows 11 **DoH Mode** + **DoH URL** (`https://...`), and optional Windows 11 24H2+ **DoT Mode** + **DoT Host** (e.g., `dns.quad9.net` or `dns.quad9.net:853`).
-4. Click **Save Profile** — NetToggle RS validates every address (and DoH URL / DoT hostname), writes `%APPDATA%\NetToggle\config.toml` atomically, and updates both the **Network Adapters** dropdown and **System Tray** menu immediately.
-5. Click **Test Ping** (or **Test All Pings**) to measure real UDP/53 query RTT on a background thread and persist the latest result in the **Ping** column.
-6. To switch your live adapter, select it on the **Network Adapters** tab, choose your profile, and click **Apply DNS** (an immutable `initial.json` backup is created once before your first change, and `last.json` is saved before each mutation).
+2. Filter profiles with **All**, **Ad-Block**, **Family**, **Encrypted**, or **Custom**, and click **PING** to sort fastest-first.
+3. Click a **Quick-fill** button (**AdGuard**, **Family**, **Cloudflare**, **Quad9**, **Google**), select a row to edit, click **+ New**, or toggle **Mix 1/2** to pick primary (`1`) and alternate (`2`) servers from two different static providers (**Swap 1↔2** reverses their order).
+4. Enter a **Profile key** (lowercase letters, digits, `-`, or `_`), **Display name**, **Mode** (`Static` or `DHCP`), comma-separated **IPv4** / optional **IPv6** servers, optional Windows 11 **DoH** mode + URL (`https://…`), and optional Windows 11 24H2+ **DoT** mode + hostname (e.g., `dns.quad9.net` or `dns.quad9.net:853`).
+5. Click **Save** to persist to `%APPDATA%\NetToggle\config.toml`, or **Save & Apply** to validate, save atomically, and apply directly to the adapter shown in **Applies to:** above the button bar.
+6. Click **Test Ping** (or **Test All Pings**) to measure validated UDP/53 query RTT on a background thread and persist the latest result in the **Ping** column.
 
-> **DoH / DoT build note:** Native DoH uses `DNS_INTERFACE_SETTINGS3` on Windows 11. Native DoT uses `netsh dnsclient` (`dothost=`) and requires **Windows 11 24H2 (build 26100+)** or Windows Server 2025. On older Windows builds without support, `Auto` / `On (Fallback)` fall back with a warning, while `Strict` returns an error instead of leaking plaintext DNS.
+> **DoH / DoT build note:** Native DoH uses `DNS_INTERFACE_SETTINGS3` on Windows 11 (and runs a reachability bootstrap pre-flight against the target resolver before applying `Strict` DoH). Native DoT uses `netsh dnsclient` (`dothost=`) and requires **Windows 11 24H2 (build 26100+)** or Windows Server 2025. On older Windows builds without support, `Auto` / `On (Fallback)` fall back with a warning, while `Strict` returns an error instead of leaking plaintext DNS.
+
+> **Optional `encrypted-proxy` feature:** For future DoQ/DoH3 local encrypted DNS proxy work without bloating the default binary, an opt-in Cargo feature scaffold (`cargo build --features encrypted-proxy`) provides `src/proxy.rs` (loopback validation, port-53 availability check, stub listener, and guaranteed snapshot rollback on drop). Full QUIC/HTTP3 wire transport is not bundled in the default release binary.
 
 #### Restore your previous or original DNS settings
 - **Last snapshot:** Click **Restore Snapshot** in the top header bar, **Snapshots & Settings → Restore Last Snapshot**, or tray menu → **Restore Last Snapshot**.
@@ -177,7 +179,8 @@ src/
   traits.rs     # Pure domain types, NetworkBackend trait, DryRunBackend, EventDebouncer
   config.rs     # Pure TOML loader, validator, atomic saver, DoH/latency persistence
   snapshot.rs   # Pure pre-change snapshots, immutable initial backup, diffing, rollback planner
-  dns_ping.rs   # Pure-stdlib RFC 1035 UDP/53 DNS query latency tester
+  dns_ping.rs   # Pure-stdlib validated RFC 1035 UDP/53 latency tester & DoH bootstrap check
+  proxy.rs      # Opt-in (`--features encrypted-proxy`) loopback DoQ/DoH3 proxy scaffold & rollback guard
   adapters.rs   # IP Helper enumeration + NotifyIpInterfaceChange / Unicast listeners
   dns.rs        # Get/SetInterfaceDnsSettings (v1 + v3 DoH), netsh dnsclient DoT (24H2+), flush
   ics.rs        # COM INetSharingManager isolated on a dedicated MTA worker thread

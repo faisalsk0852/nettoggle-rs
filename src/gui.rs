@@ -18,9 +18,9 @@ use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateFontW, CreatePen, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH,
     DT_CENTER, DT_EDITCONTROL, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
     DT_VCENTER, DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FF_DONTCARE,
-    FW_BOLD, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD, FillRect, HBRUSH, HDC, HFONT, HGDIOBJ,
-    InvalidateRect, LineTo, MoveToEx, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, RoundRect,
-    SRCCOPY, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    FW_BOLD, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD, FillRect, GetStockObject, HBRUSH, HDC, HFONT,
+    HGDIOBJ, InvalidateRect, LineTo, MoveToEx, NULL_BRUSH, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+    PS_SOLID, RoundRect, SRCCOPY, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
@@ -46,7 +46,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::PCWSTR;
 
 use crate::adapters::{str_to_utf16_nul, u16_buf_to_string};
-use crate::config::{AppConfig, is_valid_doh_template, is_valid_dot_host};
+use crate::config::{
+    AppConfig, build_mixed_servers, is_valid_doh_template, is_valid_dot_host, profile_category,
+    profile_matches_filter, swap_primary_alternate,
+};
 use crate::snapshot::Snapshot;
 use crate::system::is_process_elevated;
 use crate::traits::{
@@ -111,6 +114,14 @@ const ID_BTN_PROF_DELETE: usize = 3032;
 const ID_BTN_PROF_APPLY: usize = 3033;
 const ID_BTN_PROF_TEST: usize = 3034;
 const ID_BTN_PROF_TEST_ALL: usize = 3035;
+const ID_BTN_PROF_MIX: usize = 3040;
+const ID_BTN_PROF_SWAP: usize = 3041;
+const ID_BTN_CAT_ALL: usize = 3050;
+const ID_BTN_CAT_ADBLOCK: usize = 3051;
+const ID_BTN_CAT_FAMILY: usize = 3052;
+const ID_BTN_CAT_ENCRYPTED: usize = 3053;
+const ID_BTN_CAT_CUSTOM: usize = 3054;
+const ID_BTN_SORT_PING: usize = 3055;
 
 // Tab 2: ICS
 const ID_CB_ICS_PUBLIC: usize = 4001;
@@ -146,12 +157,14 @@ const COLOR_CMD_BAR_END: COLORREF = rgb(30, 41, 59); // #1E293B
 const COLOR_CMD_BORDER: COLORREF = rgb(51, 65, 85); // #334155
 const COLOR_CMD_TEXT: COLORREF = rgb(248, 250, 252); // #F8FAFC
 const COLOR_CMD_MUTED: COLORREF = rgb(148, 163, 184); // #94A3B8
+const COLOR_CMD_FOCUS: COLORREF = rgb(163, 250, 239); // #A3FAEF (12.18:1 on #1E293B)
 
 const COLOR_PRIMARY: COLORREF = rgb(0, 92, 85); // #005C55
 const COLOR_PRIMARY_HOVER: COLORREF = rgb(15, 118, 110); // #0F766E
 const COLOR_PRIMARY_SOFT: COLORREF = rgb(230, 244, 242); // soft teal tint
 const COLOR_PRIMARY_BADGE_BG: COLORREF = rgb(224, 242, 240);
 
+const COLOR_MIX_ALT: COLORREF = rgb(0, 81, 213); // #0051D5 (6.69:1 vs white)
 const COLOR_SECONDARY_SOFT: COLORREF = rgb(219, 225, 255); // #DBE1FF
 const COLOR_SECONDARY_TEXT: COLORREF = rgb(0, 23, 75); // #00174B
 const COLOR_ROW_SELECTED: COLORREF = rgb(238, 242, 255); // soft #DBE1FF/40
@@ -160,13 +173,13 @@ const COLOR_PAGE_BG: COLORREF = rgb(241, 245, 249); // #F1F5F9
 const COLOR_CARD_BG: COLORREF = rgb(255, 255, 255); // #FFFFFF
 const COLOR_INSET_BG: COLORREF = rgb(248, 250, 252); // #F8FAFC
 const COLOR_NEUTRAL_BG: COLORREF = rgb(238, 242, 246); // #EEF2F6
-const COLOR_BORDER: COLORREF = rgb(226, 232, 240); // #E2E8F0
-const COLOR_BORDER_STRONG: COLORREF = rgb(203, 213, 225); // #CBD5E1
+const COLOR_BORDER: COLORREF = rgb(226, 232, 240); // #E2E8F0 (decorative dividers)
+const COLOR_CONTROL_BORDER: COLORREF = rgb(118, 133, 153); // #768599 (3.76:1 vs #FFFFFF)
 const COLOR_SHADOW: COLORREF = rgb(226, 232, 240); // subtle elevation border
 
 const COLOR_TEXT_MAIN: COLORREF = rgb(15, 23, 42); // #0F172A
-const COLOR_TEXT_MUTED: COLORREF = rgb(71, 85, 105); // #475569
-const COLOR_TEXT_OUTLINE: COLORREF = rgb(100, 116, 139); // #64748B
+const COLOR_TEXT_MUTED: COLORREF = rgb(71, 85, 105); // #475569 (7.24:1 vs #F8FAFC)
+const COLOR_TEXT_OUTLINE: COLORREF = rgb(82, 96, 113); // #526071 (5.71:1 vs #EEF2F6)
 
 const COLOR_SUCCESS: COLORREF = rgb(21, 128, 61); // #15803D
 const COLOR_SUCCESS_BG: COLORREF = rgb(220, 252, 231); // #DCFCE7
@@ -248,6 +261,29 @@ pub enum GuiCommand {
         dot_mode: DotMode,
         /// Optional DoT hostname (`host` or `host:853`).
         dot_host: String,
+    },
+    /// Validate, save atomically to `config.toml`, and apply to `target_guid`.
+    SaveAndApplyProfile {
+        /// Profile key.
+        key: String,
+        /// User-visible display label.
+        display_name: String,
+        /// `"static"` or `"dhcp"`.
+        mode: String,
+        /// Comma-separated IPv4 list.
+        ipv4: String,
+        /// Comma-separated IPv6 list.
+        ipv6: String,
+        /// Optional DoH encryption mode.
+        doh_mode: DohMode,
+        /// Optional HTTPS DoH template URL.
+        doh_template: String,
+        /// Optional DoT encryption mode (`netsh dnsclient`, Windows 11 24H2+).
+        dot_mode: DotMode,
+        /// Optional DoT hostname (`host` or `host:853`).
+        dot_host: String,
+        /// Normalized target adapter GUID.
+        target_guid: String,
     },
     /// Remove a DNS profile from `config.toml`.
     DeleteProfile {
@@ -348,6 +384,7 @@ struct CachedProfile {
     config: DnsConfig,
     doh: DohSettings,
     dot: DotSettings,
+    category: Option<String>,
     last_latency_ms: Option<u32>,
     last_latency_tested_unix: Option<u64>,
 }
@@ -390,6 +427,7 @@ struct DashboardInternals {
     // Tab navigation
     tab_index: usize,
     tab_buttons: [HWND; 4],
+    btn_hdr_restore: HWND,
     btn_hdr_update: HWND,
     populating: bool,
 
@@ -415,6 +453,15 @@ struct DashboardInternals {
     ed_prof_dot_host: HWND,
     selected_profile_idx: Option<usize>,
     profiles_scroll: usize,
+    active_category: String,
+    sort_by_ping: bool,
+    mix_mode: bool,
+    mix_primary_key: Option<String>,
+    mix_alternate_key: Option<String>,
+    cat_buttons: [HWND; 5],
+    btn_prof_mix: HWND,
+    btn_prof_swap: HWND,
+    btn_sort_ping: HWND,
     prof_feedback: String,
     prof_feedback_is_error: bool,
     cached_profiles: Vec<CachedProfile>,
@@ -960,7 +1007,7 @@ fn build_controls(
         fonts.body_semi,
         dpi,
     )?;
-    let _ = create_owner_btn(
+    let btn_hdr_restore = create_owner_btn(
         hwnd,
         hinstance,
         "Restore Snapshot",
@@ -1111,24 +1158,132 @@ fn build_controls(
     ];
 
     // --- Tab 1: DNS Profiles ---
+    let btn_prof_mix = create_owner_btn(
+        hwnd,
+        hinstance,
+        "Mix 1/2",
+        350,
+        154,
+        74,
+        30,
+        ID_BTN_PROF_MIX,
+        fonts.small_bold,
+        dpi,
+    )?;
+    let btn_prof_swap = create_owner_btn(
+        hwnd,
+        hinstance,
+        "Swap 1↔2",
+        436,
+        154,
+        82,
+        30,
+        ID_BTN_PROF_SWAP,
+        fonts.small_bold,
+        dpi,
+    )?;
     let btn_prof_new = create_owner_btn(
         hwnd,
         hinstance,
-        "+ New / Clear",
-        504,
-        156,
-        112,
-        32,
+        "+ New",
+        530,
+        154,
+        88,
+        30,
         ID_BTN_PROF_NEW,
         fonts.body_semi,
         dpi,
     )?;
+
+    // Category filter chips (>= 24px height per WCAG 2.5.8)
+    let btn_cat_all = create_owner_btn(
+        hwnd,
+        hinstance,
+        "All",
+        40,
+        198,
+        46,
+        24,
+        ID_BTN_CAT_ALL,
+        fonts.small_bold,
+        dpi,
+    )?;
+    let btn_cat_adblock = create_owner_btn(
+        hwnd,
+        hinstance,
+        "Ad-Block",
+        98,
+        198,
+        76,
+        24,
+        ID_BTN_CAT_ADBLOCK,
+        fonts.small_bold,
+        dpi,
+    )?;
+    let btn_cat_family = create_owner_btn(
+        hwnd,
+        hinstance,
+        "Family",
+        186,
+        198,
+        62,
+        24,
+        ID_BTN_CAT_FAMILY,
+        fonts.small_bold,
+        dpi,
+    )?;
+    let btn_cat_encrypted = create_owner_btn(
+        hwnd,
+        hinstance,
+        "Encrypted",
+        260,
+        198,
+        82,
+        24,
+        ID_BTN_CAT_ENCRYPTED,
+        fonts.small_bold,
+        dpi,
+    )?;
+    let btn_cat_custom = create_owner_btn(
+        hwnd,
+        hinstance,
+        "Custom",
+        354,
+        198,
+        70,
+        24,
+        ID_BTN_CAT_CUSTOM,
+        fonts.small_bold,
+        dpi,
+    )?;
+    let cat_buttons = [
+        btn_cat_all,
+        btn_cat_adblock,
+        btn_cat_family,
+        btn_cat_encrypted,
+        btn_cat_custom,
+    ];
+
+    // Keyboard-focusable sortable PING column header
+    let btn_sort_ping = create_owner_btn(
+        hwnd,
+        hinstance,
+        "PING",
+        380,
+        231,
+        72,
+        28,
+        ID_BTN_SORT_PING,
+        fonts.small_bold,
+        dpi,
+    )?;
+
     let btn_prof_test_all = create_owner_btn(
         hwnd,
         hinstance,
         "Test All Pings",
-        44,
-        613,
+        40,
+        612,
         118,
         28,
         ID_BTN_PROF_TEST_ALL,
@@ -1138,10 +1293,10 @@ fn build_controls(
     let btn_p1 = create_owner_btn(
         hwnd,
         hinstance,
-        "AdGuard Ads",
+        "AdGuard",
         674,
         210,
-        84,
+        74,
         24,
         ID_BTN_PRESET_ADGUARD,
         fonts.small,
@@ -1150,10 +1305,10 @@ fn build_controls(
     let btn_p2 = create_owner_btn(
         hwnd,
         hinstance,
-        "AdGuard Fam",
-        764,
+        "Family",
+        756,
         210,
-        88,
+        64,
         24,
         ID_BTN_PRESET_ADGUARD_FAM,
         fonts.small,
@@ -1163,9 +1318,9 @@ fn build_controls(
         hwnd,
         hinstance,
         "Cloudflare",
-        858,
+        828,
         210,
-        74,
+        82,
         24,
         ID_BTN_PRESET_CLOUDFLARE,
         fonts.small,
@@ -1175,9 +1330,9 @@ fn build_controls(
         hwnd,
         hinstance,
         "Quad9",
-        938,
+        918,
         210,
-        54,
+        64,
         24,
         ID_BTN_PRESET_QUAD9,
         fonts.small,
@@ -1187,9 +1342,9 @@ fn build_controls(
         hwnd,
         hinstance,
         "Google",
-        998,
+        990,
         210,
-        62,
+        70,
         24,
         ID_BTN_PRESET_GOOGLE,
         fonts.small,
@@ -1329,7 +1484,7 @@ fn build_controls(
         "Delete",
         674,
         594,
-        78,
+        68,
         36,
         ID_BTN_PROF_DELETE,
         fonts.body_semi,
@@ -1339,41 +1494,49 @@ fn build_controls(
         hwnd,
         hinstance,
         "Test Ping",
-        760,
+        752,
         594,
-        86,
+        82,
         36,
         ID_BTN_PROF_TEST,
-        fonts.body_semi,
-        dpi,
-    )?;
-    let btn_prof_apply = create_owner_btn(
-        hwnd,
-        hinstance,
-        "Apply",
-        854,
-        594,
-        90,
-        36,
-        ID_BTN_PROF_APPLY,
         fonts.body_semi,
         dpi,
     )?;
     let btn_prof_save = create_owner_btn(
         hwnd,
         hinstance,
-        "Save Profile",
-        952,
+        "Save",
+        844,
         594,
-        108,
+        68,
         36,
         ID_BTN_PROF_SAVE,
         fonts.body_semi,
         dpi,
     )?;
+    let btn_prof_apply = create_owner_btn(
+        hwnd,
+        hinstance,
+        "Save & Apply",
+        922,
+        594,
+        138,
+        36,
+        ID_BTN_PROF_APPLY,
+        fonts.body_semi,
+        dpi,
+    )?;
 
     let tab1_controls = vec![
+        btn_prof_mix,
+        btn_prof_swap,
         btn_prof_new,
+        btn_cat_all,
+        btn_cat_adblock,
+        btn_cat_family,
+        btn_cat_encrypted,
+        btn_cat_custom,
+        btn_sort_ping,
         btn_prof_test_all,
         btn_p1,
         btn_p2,
@@ -1391,8 +1554,8 @@ fn build_controls(
         ed_prof_dot_host,
         btn_prof_del,
         btn_prof_test,
-        btn_prof_apply,
         btn_prof_save,
+        btn_prof_apply,
     ];
 
     // --- Tab 2: ICS ---
@@ -1650,12 +1813,13 @@ fn build_controls(
         fonts,
         white_brush,
         _white_brush_g,
-        banner_subtitle: "Scanning network adapters...".to_owned(),
+        banner_subtitle: "Scanning network adapters…".to_owned(),
         banner_color: COLOR_STATUS_NONE,
         footer_status: "Ready. Closing this window hides NetToggle RS to the system tray."
             .to_owned(),
         tab_index: 0,
         tab_buttons,
+        btn_hdr_restore,
         btn_hdr_update,
         populating: false,
         tab0_controls,
@@ -1677,8 +1841,16 @@ fn build_controls(
         ed_prof_dot_host,
         selected_profile_idx: None,
         profiles_scroll: 0,
-        prof_feedback: "Select a profile to edit, test latency, or pick a quick-fill preset."
-            .to_owned(),
+        active_category: "All".to_owned(),
+        sort_by_ping: false,
+        mix_mode: false,
+        mix_primary_key: None,
+        mix_alternate_key: None,
+        cat_buttons,
+        btn_prof_mix,
+        btn_prof_swap,
+        btn_sort_ping,
+        prof_feedback: "Select a profile to edit, test latency, or use Mix 1/2.".to_owned(),
         prof_feedback_is_error: false,
         cached_profiles: Vec::new(),
         tab2_controls,
@@ -1776,6 +1948,7 @@ fn sync_update_buttons(d: &DashboardInternals) {
             let _ = ShowWindow(d.btn_hdr_update, SW_SHOW);
             let _ = EnableWindow(d.btn_hdr_update, true);
             let _ = InvalidateRect(Some(d.btn_hdr_update), None, false);
+            let _ = InvalidateRect(Some(d.btn_hdr_restore), None, false);
 
             let _ = windows::Win32::UI::WindowsAndMessaging::MoveWindow(
                 d.btn_set_check_update,
@@ -1802,9 +1975,9 @@ fn sync_update_buttons(d: &DashboardInternals) {
         set_text(
             d.btn_set_check_update,
             if matches!(d.update_state, UpdateUiState::Checking) {
-                "Checking..."
+                "Checking…"
             } else if matches!(d.update_state, UpdateUiState::Installing { .. }) {
-                "Installing Update..."
+                "Installing Update…"
             } else {
                 "Check for Updates"
             },
@@ -1812,6 +1985,7 @@ fn sync_update_buttons(d: &DashboardInternals) {
         // SAFETY: Hides header pill and restores full-width Check for Updates button.
         unsafe {
             let _ = ShowWindow(d.btn_hdr_update, SW_HIDE);
+            let _ = InvalidateRect(Some(d.btn_hdr_restore), None, false);
             let _ = ShowWindow(d.btn_set_install_update, SW_HIDE);
             let _ = windows::Win32::UI::WindowsAndMessaging::MoveWindow(
                 d.btn_set_check_update,
@@ -1917,6 +2091,7 @@ fn apply_state(d: &mut DashboardInternals, state: &DashboardState<'_>) {
             config: spec.config.clone(),
             doh: spec.doh.clone(),
             dot: spec.dot.clone(),
+            category: spec.category.clone(),
             last_latency_ms: spec.last_latency_ms,
             last_latency_tested_unix: spec.last_latency_tested_unix,
         })
@@ -2142,11 +2317,114 @@ fn load_selected_profile_into_form(d: &mut DashboardInternals) {
             set_ip_fields_enabled(d, true);
         }
     }
-    d.prof_feedback = format!(
-        "Editing `{}` — click Save Profile to apply changes.",
-        prof.key
-    );
+    d.prof_feedback = format!("Editing “{}” — click Save or Save & Apply.", prof.key);
     d.prof_feedback_is_error = false;
+}
+
+fn filtered_profile_indices(d: &DashboardInternals) -> Vec<usize> {
+    let mut out: Vec<usize> = d
+        .cached_profiles
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| {
+            let spec = crate::config::ProfileSpec {
+                display_name: p.display_name.clone(),
+                config: p.config.clone(),
+                doh: p.doh.clone(),
+                dot: p.dot.clone(),
+                category: p.category.clone(),
+                last_latency_ms: p.last_latency_ms,
+                last_latency_tested_unix: p.last_latency_tested_unix,
+            };
+            profile_matches_filter(&p.key, &spec, &d.active_category)
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+    if d.sort_by_ping {
+        out.sort_by(|&a, &b| {
+            let pa = d.cached_profiles.get(a);
+            let pb = d.cached_profiles.get(b);
+            match (pa, pb) {
+                (Some(x), Some(y)) => (
+                    x.last_latency_ms.is_none(),
+                    x.last_latency_ms.unwrap_or(u32::MAX),
+                    x.key.as_str(),
+                )
+                    .cmp(&(
+                        y.last_latency_ms.is_none(),
+                        y.last_latency_ms.unwrap_or(u32::MAX),
+                        y.key.as_str(),
+                    )),
+                _ => std::cmp::Ordering::Equal,
+            }
+        });
+    }
+    out
+}
+
+fn cached_profile_category(p: &CachedProfile) -> String {
+    let spec = crate::config::ProfileSpec {
+        display_name: p.display_name.clone(),
+        config: p.config.clone(),
+        doh: p.doh.clone(),
+        dot: p.dot.clone(),
+        category: p.category.clone(),
+        last_latency_ms: p.last_latency_ms,
+        last_latency_tested_unix: p.last_latency_tested_unix,
+    };
+    profile_category(&p.key, &spec).to_owned()
+}
+
+fn invalidate_tab1_buttons(d: &DashboardInternals) {
+    // SAFETY: Explicitly invalidates owner-drawn Tab 1 controls under `WS_CLIPCHILDREN`.
+    unsafe {
+        for btn in &d.cat_buttons {
+            let _ = InvalidateRect(Some(*btn), None, false);
+        }
+        let _ = InvalidateRect(Some(d.btn_prof_mix), None, false);
+        let _ = InvalidateRect(Some(d.btn_prof_swap), None, false);
+        let _ = InvalidateRect(Some(d.btn_sort_ping), None, false);
+    }
+}
+
+fn populate_mixed_into_editor(d: &mut DashboardInternals, key1: &str, key2: &str) {
+    let Some(p1) = d.cached_profiles.iter().find(|p| p.key == key1).cloned() else {
+        return;
+    };
+    let Some(p2) = d.cached_profiles.iter().find(|p| p.key == key2).cloned() else {
+        return;
+    };
+    let (v4, v6) = build_mixed_servers(&p1.config, &p2.config);
+    let mix_key = format!(
+        "mix-{}-{}",
+        sanitize_key_part(&p1.key),
+        sanitize_key_part(&p2.key)
+    );
+    let n1 = p1.display_name.split(['(', ' ']).next().unwrap_or(&p1.key);
+    let n2 = p2.display_name.split(['(', ' ']).next().unwrap_or(&p2.key);
+    let mix_name = format!("{n1} + {n2}");
+
+    set_text(d.ed_prof_key, &mix_key);
+    set_text(d.ed_prof_name, &mix_name);
+    set_combo_sel(d.cb_prof_mode, 0);
+    set_text(d.ed_prof_ipv4, &join_csv(&v4));
+    set_text(d.ed_prof_ipv6, &join_csv(&v6));
+    set_combo_sel(d.cb_prof_doh_mode, 0);
+    set_text(d.ed_prof_doh_template, "");
+    set_combo_sel(d.cb_prof_dot_mode, 0);
+    set_text(d.ed_prof_dot_host, "");
+    set_ip_fields_enabled(d, true);
+    d.selected_profile_idx = None;
+    d.prof_feedback = format!("Mix ready: #1 {n1} + #2 {n2} (DoH/DoT off)");
+    d.prof_feedback_is_error = false;
+}
+
+fn sanitize_key_part(raw: &str) -> String {
+    raw.bytes()
+        .filter(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+        .take(12)
+        .map(|b| (b as char).to_ascii_lowercase())
+        .collect()
 }
 
 fn fill_preset(
@@ -2171,7 +2449,7 @@ fn fill_preset(
     set_combo_sel(d.cb_prof_dot_mode, dot_mode_to_combo_index(DotMode::Off));
     set_text(d.ed_prof_dot_host, dot_host);
     set_ip_fields_enabled(d, true);
-    d.prof_feedback = format!("Loaded `{name}` (DoH + DoT preset) — click Save Profile.");
+    d.prof_feedback = format!("Loaded `{name}` (DoH + DoT preset) — click Save or Save & Apply.");
     d.prof_feedback_is_error = false;
     // SAFETY: Triggers repaint for feedback text.
     unsafe {
@@ -2367,20 +2645,55 @@ fn handle_table_click(d: &mut DashboardInternals, x: i32, y: i32) {
         1 => {
             let left = scale(24, dpi);
             let right = scale(634, dpi);
-            let top = scale(236, dpi);
-            let row_h = scale(46, dpi);
-            let max_bottom = top + row_h * 8;
+            let top = scale(261, dpi);
+            let row_h = scale(49, dpi);
+            let max_bottom = top + row_h * 7;
             if x >= left && x <= right && y >= top && y < max_bottom {
                 let rel = ((y - top) / row_h) as usize;
-                let idx = d.profiles_scroll.saturating_add(rel);
-                if idx < d.cached_profiles.len() {
+                let filtered = filtered_profile_indices(d);
+                let pos = d.profiles_scroll.saturating_add(rel);
+                let Some(&idx) = filtered.get(pos) else {
+                    return;
+                };
+                if d.mix_mode {
+                    let Some(clicked) = d.cached_profiles.get(idx).cloned() else {
+                        return;
+                    };
+                    if matches!(clicked.config, DnsConfig::Dhcp) {
+                        d.prof_feedback =
+                            "DHCP cannot be mixed — pick a static DNS provider.".to_owned();
+                        d.prof_feedback_is_error = true;
+                        invalidate_all(d.hwnd);
+                        return;
+                    }
+                    match (d.mix_primary_key.clone(), d.mix_alternate_key.clone()) {
+                        (None, _) | (Some(_), Some(_)) => {
+                            d.mix_primary_key = Some(clicked.key.clone());
+                            d.mix_alternate_key = None;
+                            d.selected_profile_idx = Some(idx);
+                            load_selected_profile_into_form(d);
+                            d.prof_feedback = format!(
+                                "#1 selected: {}. Click another provider for #2.",
+                                clicked.key
+                            );
+                            d.prof_feedback_is_error = false;
+                        }
+                        (Some(first_key), None) if first_key == clicked.key => {
+                            d.prof_feedback =
+                                "Already picked as #1 — click a different provider for #2."
+                                    .to_owned();
+                            d.prof_feedback_is_error = false;
+                        }
+                        (Some(first_key), None) => {
+                            d.mix_alternate_key = Some(clicked.key.clone());
+                            populate_mixed_into_editor(d, &first_key, &clicked.key);
+                        }
+                    }
+                } else {
                     d.selected_profile_idx = Some(idx);
                     load_selected_profile_into_form(d);
-                    // SAFETY: Schedules repaint for updated selection highlight.
-                    unsafe {
-                        let _ = InvalidateRect(Some(d.hwnd), None, false);
-                    }
                 }
+                invalidate_all(d.hwnd);
             }
         }
         _ => {}
@@ -2403,7 +2716,8 @@ fn handle_mouse_wheel(d: &mut DashboardInternals, delta: i16) {
             }
         }
         1 => {
-            let max_scroll = d.cached_profiles.len().saturating_sub(8);
+            let total = filtered_profile_indices(d).len();
+            let max_scroll = total.saturating_sub(7);
             if step_down {
                 d.profiles_scroll = (d.profiles_scroll + 1).min(max_scroll);
             } else {
@@ -2519,6 +2833,71 @@ fn handle_command(d: &mut DashboardInternals, id: usize, notify_code: u32) {
             "https://dns.google/dns-query",
             "dns.google",
         ),
+        ID_BTN_PROF_MIX => {
+            d.mix_mode = !d.mix_mode;
+            d.mix_primary_key = None;
+            d.mix_alternate_key = None;
+            d.prof_feedback = if d.mix_mode {
+                "Mix mode on: click provider #1 (primary), then #2 (alternate).".to_owned()
+            } else {
+                "Mix mode off. Click any profile to edit.".to_owned()
+            };
+            d.prof_feedback_is_error = false;
+            invalidate_tab1_buttons(d);
+            invalidate_all(d.hwnd);
+        }
+        ID_BTN_PROF_SWAP => {
+            if d.mix_mode
+                && let (Some(p1), Some(p2)) =
+                    (d.mix_primary_key.clone(), d.mix_alternate_key.clone())
+            {
+                d.mix_primary_key = Some(p2.clone());
+                d.mix_alternate_key = Some(p1.clone());
+                populate_mixed_into_editor(d, &p2, &p1);
+                d.prof_feedback = format!("Swapped #1 and #2: #1 {p2} + #2 {p1}.");
+                d.prof_feedback_is_error = false;
+            } else {
+                let v4 = get_text(d.ed_prof_ipv4);
+                let v6 = get_text(d.ed_prof_ipv6);
+                let (sw4, sw6) = swap_primary_alternate(&v4, &v6);
+                if sw4 == v4.trim() && sw6 == v6.trim() {
+                    d.prof_feedback =
+                        "Add at least two DNS servers to swap primary/alternate.".to_owned();
+                    d.prof_feedback_is_error = true;
+                } else {
+                    set_text(d.ed_prof_ipv4, &sw4);
+                    set_text(d.ed_prof_ipv6, &sw6);
+                    d.prof_feedback =
+                        "Swapped primary and alternate servers in the editor.".to_owned();
+                    d.prof_feedback_is_error = false;
+                }
+            }
+            invalidate_all(d.hwnd);
+        }
+        ID_BTN_CAT_ALL | ID_BTN_CAT_ADBLOCK | ID_BTN_CAT_FAMILY | ID_BTN_CAT_ENCRYPTED
+        | ID_BTN_CAT_CUSTOM => {
+            d.active_category = match id {
+                ID_BTN_CAT_ADBLOCK => "Ad-Block",
+                ID_BTN_CAT_FAMILY => "Family",
+                ID_BTN_CAT_ENCRYPTED => "Encrypted",
+                ID_BTN_CAT_CUSTOM => "Custom",
+                _ => "All",
+            }
+            .to_owned();
+            d.profiles_scroll = 0;
+            invalidate_tab1_buttons(d);
+            invalidate_all(d.hwnd);
+        }
+        ID_BTN_SORT_PING => {
+            d.sort_by_ping = !d.sort_by_ping;
+            d.profiles_scroll = 0;
+            set_text(
+                d.btn_sort_ping,
+                if d.sort_by_ping { "PING ↑" } else { "PING" },
+            );
+            invalidate_tab1_buttons(d);
+            invalidate_all(d.hwnd);
+        }
         ID_BTN_PROF_NEW => {
             d.selected_profile_idx = None;
             set_text(d.ed_prof_key, "");
@@ -2631,36 +3010,84 @@ fn handle_command(d: &mut DashboardInternals, id: usize, notify_code: u32) {
             if confirm_box(
                 d.hwnd,
                 "Delete DNS Profile",
-                &format!("Delete DNS profile `{}` from config.toml?", key.trim()),
+                &format!(
+                    "Delete profile `{}` from config.toml?\n\nThis cannot be undone.",
+                    key.trim()
+                ),
             ) {
                 emit(d, GuiCommand::DeleteProfile { key });
             }
         }
         ID_BTN_PROF_APPLY => {
-            let profile = d
-                .selected_profile_idx
-                .and_then(|i| d.cached_profiles.get(i))
-                .map(|p| p.key.clone())
-                .unwrap_or_else(|| get_text(d.ed_prof_key));
-            let guid = selected_adapter(d)
+            let key = get_text(d.ed_prof_key);
+            let display_name = get_text(d.ed_prof_name);
+            let mode = if get_combo_sel(d.cb_prof_mode).unwrap_or(0) == 1 {
+                "dhcp"
+            } else {
+                "static"
+            };
+            let ipv4 = get_text(d.ed_prof_ipv4);
+            let ipv6 = get_text(d.ed_prof_ipv6);
+            let doh_mode = if mode == "dhcp" {
+                DohMode::Off
+            } else {
+                combo_index_to_doh_mode(get_combo_sel(d.cb_prof_doh_mode))
+            };
+            let doh_template = if mode == "dhcp" {
+                String::new()
+            } else {
+                get_text(d.ed_prof_doh_template)
+            };
+            let dot_mode = if mode == "dhcp" {
+                DotMode::Off
+            } else {
+                combo_index_to_dot_mode(get_combo_sel(d.cb_prof_dot_mode))
+            };
+            let dot_host = if mode == "dhcp" {
+                String::new()
+            } else {
+                get_text(d.ed_prof_dot_host)
+            };
+            if let Err(err) = validate_profile_inputs(
+                &key,
+                mode,
+                &ipv4,
+                &ipv6,
+                doh_mode,
+                &doh_template,
+                dot_mode,
+                &dot_host,
+            ) {
+                d.prof_feedback = err;
+                d.prof_feedback_is_error = true;
+                invalidate_all(d.hwnd);
+                return;
+            }
+            let target_guid = selected_adapter(d)
                 .map(|a| a.id.guid.clone())
                 .or_else(|| select_primary_adapter(&d.cached_adapters).map(|a| a.id.guid.clone()));
-            match guid {
-                Some(g) if !profile.trim().is_empty() => {
-                    emit(
-                        d,
-                        GuiCommand::ApplyDns {
-                            guid: g,
-                            profile: profile.trim().to_ascii_lowercase(),
-                        },
-                    );
-                }
-                _ => {
-                    d.prof_feedback = "Select a profile (and adapter) before applying.".to_owned();
-                    d.prof_feedback_is_error = true;
-                    invalidate_all(d.hwnd);
-                }
-            }
+            let Some(target_guid) = target_guid else {
+                d.prof_feedback =
+                    "No network adapter selected — switch to Network Adapters first.".to_owned();
+                d.prof_feedback_is_error = true;
+                invalidate_all(d.hwnd);
+                return;
+            };
+            emit(
+                d,
+                GuiCommand::SaveAndApplyProfile {
+                    key,
+                    display_name,
+                    mode: mode.to_owned(),
+                    ipv4,
+                    ipv6,
+                    doh_mode,
+                    doh_template,
+                    dot_mode,
+                    dot_host,
+                    target_guid,
+                },
+            );
         }
 
         ID_BTN_ICS_ENABLE => {
@@ -2761,6 +3188,8 @@ enum BtnStyle {
     Secondary,
     Destructive,
     PresetChip,
+    FilterChip { active: bool },
+    HeaderSort { active: bool },
     UtilityRow,
     Checkbox { checked: bool },
     Toggle { checked: bool },
@@ -2771,9 +3200,17 @@ fn draw_owner_button(dis: &DRAWITEMSTRUCT, d: &DashboardInternals) {
     let is_pressed = dis.itemState.0 & ODS_SELECTED.0 != 0;
     let is_disabled = dis.itemState.0 & ODS_DISABLED.0 != 0;
     let is_focused = dis.itemState.0 & ODS_FOCUS.0 != 0;
+    let update_visible = matches!(d.update_state, UpdateUiState::Available(_));
     let style = match id {
         ID_BTN_HDR_REFRESH | ID_BTN_HDR_FLUSH => BtnStyle::HeaderDark,
-        ID_BTN_HDR_RESTORE | ID_BTN_HDR_UPDATE => BtnStyle::HeaderTeal,
+        ID_BTN_HDR_RESTORE => {
+            if update_visible {
+                BtnStyle::HeaderDark
+            } else {
+                BtnStyle::HeaderTeal
+            }
+        }
+        ID_BTN_HDR_UPDATE => BtnStyle::HeaderTeal,
         ID_TAB_ADAPTERS => BtnStyle::Tab {
             active: d.tab_index == 0,
         },
@@ -2787,12 +3224,31 @@ fn draw_owner_button(dis: &DRAWITEMSTRUCT, d: &DashboardInternals) {
             active: d.tab_index == 3,
         },
         ID_BTN_ADAPTER_APPLY
-        | ID_BTN_PROF_SAVE
+        | ID_BTN_PROF_APPLY
         | ID_BTN_ICS_ENABLE
         | ID_BTN_SET_RESTORE
         | ID_BTN_SET_INSTALL_UPDATE
         | ID_BTN_SET_SAVE => BtnStyle::PrimaryTeal,
         ID_BTN_PROF_DELETE => BtnStyle::Destructive,
+        ID_BTN_PROF_MIX => BtnStyle::FilterChip { active: d.mix_mode },
+        ID_BTN_CAT_ALL => BtnStyle::FilterChip {
+            active: d.active_category == "All",
+        },
+        ID_BTN_CAT_ADBLOCK => BtnStyle::FilterChip {
+            active: d.active_category == "Ad-Block",
+        },
+        ID_BTN_CAT_FAMILY => BtnStyle::FilterChip {
+            active: d.active_category == "Family",
+        },
+        ID_BTN_CAT_ENCRYPTED => BtnStyle::FilterChip {
+            active: d.active_category == "Encrypted",
+        },
+        ID_BTN_CAT_CUSTOM => BtnStyle::FilterChip {
+            active: d.active_category == "Custom",
+        },
+        ID_BTN_SORT_PING => BtnStyle::HeaderSort {
+            active: d.sort_by_ping,
+        },
         ID_BTN_PRESET_ADGUARD
         | ID_BTN_PRESET_ADGUARD_FAM
         | ID_BTN_PRESET_CLOUDFLARE
@@ -2823,15 +3279,26 @@ fn draw_owner_button(dis: &DRAWITEMSTRUCT, d: &DashboardInternals) {
     let parent_bg = match style {
         BtnStyle::HeaderDark | BtnStyle::HeaderTeal => COLOR_CMD_BAR_END,
         BtnStyle::Tab { .. } => COLOR_CARD_BG,
-        BtnStyle::Toggle { .. } => COLOR_INSET_BG,
+        BtnStyle::Toggle { .. } | BtnStyle::HeaderSort { .. } => COLOR_INSET_BG,
         BtnStyle::PrimaryTeal
         | BtnStyle::Secondary
         | BtnStyle::Destructive
         | BtnStyle::PresetChip
+        | BtnStyle::FilterChip { .. }
         | BtnStyle::UtilityRow
         | BtnStyle::Checkbox { .. } => COLOR_CARD_BG,
     };
-    if id == ID_BTN_PROF_TEST_ALL {
+    if id == ID_BTN_PROF_TEST_ALL
+        || matches!(
+            id,
+            ID_BTN_CAT_ALL
+                | ID_BTN_CAT_ADBLOCK
+                | ID_BTN_CAT_FAMILY
+                | ID_BTN_CAT_ENCRYPTED
+                | ID_BTN_CAT_CUSTOM
+                | ID_BTN_SORT_PING
+        )
+    {
         fill_rect_color(hdc, &rc, COLOR_INSET_BG);
     } else if matches!(style, BtnStyle::HeaderDark | BtnStyle::HeaderTeal) {
         paint_header_gradient_slice(hdc, &rc, d.hwnd, dpi);
@@ -2844,7 +3311,7 @@ fn draw_owner_button(dis: &DRAWITEMSTRUCT, d: &DashboardInternals) {
             let track_color = if checked {
                 COLOR_PRIMARY
             } else {
-                COLOR_BORDER_STRONG
+                COLOR_CONTROL_BORDER
             };
             let h = rc.bottom - rc.top;
             draw_round_rect(hdc, &rc, h, track_color, track_color, 1);
@@ -2862,6 +3329,9 @@ fn draw_owner_button(dis: &DRAWITEMSTRUCT, d: &DashboardInternals) {
                 bottom: rc.top + knob_pad + knob_d,
             };
             draw_circle(hdc, &knob_rc, COLOR_CARD_BG, COLOR_BORDER);
+            if is_focused {
+                draw_focus_ring(hdc, &rc, h, COLOR_PRIMARY);
+            }
             return;
         }
         BtnStyle::Checkbox { checked } => {
@@ -2876,7 +3346,7 @@ fn draw_owner_button(dis: &DRAWITEMSTRUCT, d: &DashboardInternals) {
             let (fill, border) = if checked {
                 (COLOR_PRIMARY, COLOR_PRIMARY)
             } else {
-                (COLOR_CARD_BG, COLOR_TEXT_OUTLINE)
+                (COLOR_CARD_BG, COLOR_CONTROL_BORDER)
             };
             draw_round_rect(hdc, &box_rc, scale(4, dpi), fill, border, 1);
             if checked {
@@ -2896,6 +3366,9 @@ fn draw_owner_button(dis: &DRAWITEMSTRUCT, d: &DashboardInternals) {
                 COLOR_TEXT_MUTED,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
+            if is_focused {
+                draw_focus_ring(hdc, &rc, scale(6, dpi), COLOR_PRIMARY);
+            }
             return;
         }
         _ => {}
@@ -2908,7 +3381,7 @@ fn draw_owner_button(dis: &DRAWITEMSTRUCT, d: &DashboardInternals) {
             } else {
                 rgb(30, 41, 59)
             },
-            rgb(71, 85, 105),
+            rgb(100, 116, 139),
             COLOR_CMD_TEXT,
             scale(8, dpi),
             d.fonts.body_semi,
@@ -2986,7 +3459,7 @@ fn draw_owner_button(dis: &DRAWITEMSTRUCT, d: &DashboardInternals) {
                 (
                     COLOR_INSET_BG,
                     COLOR_BORDER,
-                    rgb(148, 163, 184),
+                    COLOR_TEXT_OUTLINE,
                     scale(8, dpi),
                     d.fonts.body_semi,
                     DT_CENTER,
@@ -2998,11 +3471,7 @@ fn draw_owner_button(dis: &DRAWITEMSTRUCT, d: &DashboardInternals) {
                     } else {
                         COLOR_CARD_BG
                     },
-                    if is_focused {
-                        COLOR_PRIMARY
-                    } else {
-                        COLOR_BORDER_STRONG
-                    },
+                    COLOR_CONTROL_BORDER,
                     COLOR_TEXT_MAIN,
                     scale(8, dpi),
                     d.fonts.body_semi,
@@ -3035,11 +3504,55 @@ fn draw_owner_button(dis: &DRAWITEMSTRUCT, d: &DashboardInternals) {
             if is_pressed {
                 COLOR_PRIMARY
             } else {
-                COLOR_BORDER_STRONG
+                COLOR_CONTROL_BORDER
             },
             COLOR_TEXT_MAIN,
             rc.bottom - rc.top,
             d.fonts.small,
+            DT_CENTER,
+        ),
+        BtnStyle::FilterChip { active } => (
+            if active {
+                COLOR_PRIMARY_SOFT
+            } else if is_pressed {
+                COLOR_NEUTRAL_BG
+            } else {
+                COLOR_CARD_BG
+            },
+            if active {
+                COLOR_PRIMARY
+            } else {
+                COLOR_CONTROL_BORDER
+            },
+            if active {
+                COLOR_PRIMARY
+            } else {
+                COLOR_TEXT_MAIN
+            },
+            rc.bottom - rc.top,
+            d.fonts.small_bold,
+            DT_CENTER,
+        ),
+        BtnStyle::HeaderSort { active } => (
+            if active {
+                COLOR_PRIMARY_SOFT
+            } else if is_pressed {
+                COLOR_NEUTRAL_BG
+            } else {
+                COLOR_INSET_BG
+            },
+            if active {
+                COLOR_PRIMARY
+            } else {
+                COLOR_INSET_BG
+            },
+            if active {
+                COLOR_PRIMARY
+            } else {
+                COLOR_TEXT_OUTLINE
+            },
+            scale(6, dpi),
+            d.fonts.small_bold,
             DT_CENTER,
         ),
         BtnStyle::UtilityRow => (
@@ -3048,11 +3561,7 @@ fn draw_owner_button(dis: &DRAWITEMSTRUCT, d: &DashboardInternals) {
             } else {
                 COLOR_INSET_BG
             },
-            if is_focused {
-                COLOR_PRIMARY
-            } else {
-                COLOR_BORDER
-            },
+            COLOR_CONTROL_BORDER,
             COLOR_TEXT_MAIN,
             scale(8, dpi),
             d.fonts.body_semi,
@@ -3112,6 +3621,15 @@ fn draw_owner_button(dis: &DRAWITEMSTRUCT, d: &DashboardInternals) {
             text_color,
             align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
         );
+    }
+
+    if is_focused && !is_disabled {
+        let focus_col = match style {
+            BtnStyle::HeaderDark | BtnStyle::HeaderTeal => COLOR_CMD_FOCUS,
+            BtnStyle::Destructive => COLOR_ERROR,
+            _ => COLOR_PRIMARY,
+        };
+        draw_focus_ring(hdc, &rc, radius, focus_col);
     }
 }
 
@@ -3400,7 +3918,11 @@ fn paint_chrome(hdc: HDC, d: &DashboardInternals, w: i32, h: i32) {
     };
     draw_text_styled(
         hdc,
-        "NetToggle RS v0.2.0 — Network, DNS & ICS Manager",
+        concat!(
+            "NetToggle RS v",
+            env!("CARGO_PKG_VERSION"),
+            " — Network, DNS & ICS Manager"
+        ),
         &mut foot_r,
         d.fonts.small,
         COLOR_TEXT_OUTLINE,
@@ -3538,13 +4060,23 @@ fn paint_tab_adapters(hdc: HDC, d: &DashboardInternals) {
                 } else {
                     (COLOR_NEUTRAL_BG, COLOR_TEXT_MUTED)
                 };
+                let short_pill = if mode == "DHCP / Static v6" {
+                    "DHCP + v6"
+                } else {
+                    mode.as_str()
+                };
+                let pill_w = if short_pill.len() > 6 {
+                    scale(82, dpi)
+                } else {
+                    scale(62, dpi)
+                };
                 draw_pill(
                     hdc,
-                    pad_r - scale(62, dpi),
+                    pad_r - pill_w,
                     rc.top + scale(16, dpi),
-                    scale(62, dpi),
+                    pill_w,
                     scale(22, dpi),
-                    &mode,
+                    short_pill,
                     bg,
                     fg,
                     None,
@@ -3795,7 +4327,17 @@ fn paint_tab_adapters(hdc: HDC, d: &DashboardInternals) {
             d.fonts.mono,
             COLOR_TEXT_MAIN,
         );
-        let dns_s = join_or_dash(&a.dns_servers);
+        let dns_s = {
+            let v4: Vec<_> = a.dns_servers.iter().filter(|ip| ip.is_ipv4()).collect();
+            if !v4.is_empty() {
+                v4.iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            } else {
+                join_or_dash(&a.dns_servers)
+            }
+        };
         draw_text_line(
             hdc,
             &dns_s,
@@ -3875,6 +4417,28 @@ fn paint_tab_adapters(hdc: HDC, d: &DashboardInternals) {
         scale(694, dpi),
         d,
     );
+    if d.visible_adapter_guids.len() > 5 {
+        let mut sc_rc = RECT {
+            left: scale(520, dpi),
+            top: scale(578, dpi),
+            right: scale(694, dpi),
+            bottom: scale(594, dpi),
+        };
+        let end_n = (d.adapters_scroll + 5).min(d.visible_adapter_guids.len());
+        draw_text_styled(
+            hdc,
+            &format!(
+                "{}–{} of {} • Scroll ↓",
+                d.adapters_scroll + 1,
+                end_n,
+                d.visible_adapter_guids.len()
+            ),
+            &mut sc_rc,
+            d.fonts.small,
+            COLOR_TEXT_OUTLINE,
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+    }
     let full_gw = sel
         .map(|a| join_or_dash(&a.default_gateways))
         .unwrap_or_else(|| "—".to_owned());
@@ -4023,19 +4587,20 @@ fn paint_tab_adapters(hdc: HDC, d: &DashboardInternals) {
 }
 
 // ---------------------------------------------------------------------------
-// Tab 1: DNS Profiles (Master-Detail Split)
+// Tab 1: DNS Profiles (Master-Detail Split with Categories, Ping Sort & 1/2 Mix)
 // ---------------------------------------------------------------------------
 
 fn paint_tab_profiles(hdc: HDC, d: &DashboardInternals) {
     let dpi = d.dpi;
+    let filtered = filtered_profile_indices(d);
 
     // Left Card: Saved DNS Profiles
     let left_card = scaled_rect(24, 144, 610, 504, dpi);
     draw_card(hdc, &left_card, dpi);
     draw_icon_chip(
         hdc,
-        scale(42, dpi),
-        scale(157, dpi),
+        scale(40, dpi),
+        scale(155, dpi),
         scale(30, dpi),
         COLOR_PRIMARY_SOFT,
         COLOR_PRIMARY,
@@ -4045,19 +4610,28 @@ fn paint_tab_profiles(hdc: HDC, d: &DashboardInternals) {
     draw_text_line(
         hdc,
         "Saved DNS Profiles",
-        scale(82, dpi),
-        scale(157, dpi),
-        scale(200, dpi),
+        scale(78, dpi),
+        scale(155, dpi),
+        scale(148, dpi),
         scale(30, dpi),
         d.fonts.title,
         COLOR_TEXT_MAIN,
     );
-    let count_s = d.cached_profiles.len().to_string();
+    let count_s = if filtered.len() == d.cached_profiles.len() {
+        d.cached_profiles.len().to_string()
+    } else {
+        format!("{}/{}", filtered.len(), d.cached_profiles.len())
+    };
+    let count_w = if count_s.len() > 2 {
+        scale(42, dpi)
+    } else {
+        scale(28, dpi)
+    };
     draw_pill(
         hdc,
-        scale(232, dpi),
-        scale(161, dpi),
-        scale(28, dpi),
+        scale(226, dpi),
+        scale(159, dpi),
+        count_w,
         scale(22, dpi),
         &count_s,
         COLOR_SECONDARY_SOFT,
@@ -4065,25 +4639,71 @@ fn paint_tab_profiles(hdc: HDC, d: &DashboardInternals) {
         None,
         d,
     );
+
+    // Category filter strip background
+    let cat_rc = RECT {
+        left: left_card.left + 1,
+        top: scale(192, dpi),
+        right: left_card.right - 1,
+        bottom: scale(228, dpi),
+    };
+    fill_rect_color(hdc, &cat_rc, COLOR_INSET_BG);
     fill_rect_color(
         hdc,
         &RECT {
-            left: left_card.left + 1,
-            top: scale(199, dpi),
-            right: left_card.right - 1,
-            bottom: scale(200, dpi),
+            left: cat_rc.left,
+            top: cat_rc.top,
+            right: cat_rc.right,
+            bottom: cat_rc.top + 1,
         },
         COLOR_BORDER,
     );
+    let strip_note = if d.mix_mode {
+        "Pick #1 primary, then #2 alt"
+    } else if d.sort_by_ping {
+        "Sorted fastest first"
+    } else {
+        ""
+    };
+    if !strip_note.is_empty() {
+        let mut note_rc = RECT {
+            left: scale(434, dpi),
+            top: cat_rc.top,
+            right: scale(618, dpi),
+            bottom: cat_rc.bottom,
+        };
+        draw_text_styled(
+            hdc,
+            strip_note,
+            &mut note_rc,
+            d.fonts.small,
+            if d.mix_mode {
+                COLOR_PRIMARY
+            } else {
+                COLOR_TEXT_OUTLINE
+            },
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+    }
 
     // Table header
     let th_rc = RECT {
         left: left_card.left + 1,
-        top: scale(200, dpi),
+        top: scale(228, dpi),
         right: left_card.right - 1,
-        bottom: scale(236, dpi),
+        bottom: scale(261, dpi),
     };
     fill_rect_color(hdc, &th_rc, COLOR_INSET_BG);
+    fill_rect_color(
+        hdc,
+        &RECT {
+            left: th_rc.left,
+            top: th_rc.top,
+            right: th_rc.right,
+            bottom: th_rc.top + 1,
+        },
+        COLOR_BORDER,
+    );
     fill_rect_color(
         hdc,
         &RECT {
@@ -4095,38 +4715,65 @@ fn paint_tab_profiles(hdc: HDC, d: &DashboardInternals) {
         COLOR_BORDER,
     );
     for (cx, cw, label) in [
-        (38, 96, "KEY"),
-        (138, 140, "DISPLAY NAME"),
-        (282, 58, "MODE"),
-        (344, 86, "DOH"),
-        (434, 68, "PING"),
-        (506, 118, "IPV4"),
+        (38, 174, "PROVIDER"),
+        (216, 52, "MODE"),
+        (274, 100, "DOH / DOT"),
+        (460, 160, "IPV4"),
     ] {
         draw_label_caps(
             hdc,
             label,
             scale(cx, dpi),
-            th_rc.top + scale(10, dpi),
+            th_rc.top + scale(8, dpi),
             scale(cx + cw, dpi),
             d,
         );
     }
 
-    // Rows (8 visible at once — no scrolling needed for typical configs!)
-    let row_h = scale(46, dpi);
-    for vis_i in 0..8 {
-        let idx = d.profiles_scroll.saturating_add(vis_i);
-        let Some(p) = d.cached_profiles.get(idx) else {
+    // Empty filter state
+    if filtered.is_empty() {
+        let mut empty_title = scaled_rect(60, 380, 538, 28, dpi);
+        draw_text_styled(
+            hdc,
+            &format!("No profiles match “{}”", d.active_category),
+            &mut empty_title,
+            d.fonts.title,
+            COLOR_TEXT_MAIN,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        let mut empty_sub = scaled_rect(60, 412, 538, 24, dpi);
+        draw_text_styled(
+            hdc,
+            "Select “All” above to view every saved DNS profile, or add one on the right.",
+            &mut empty_sub,
+            d.fonts.small,
+            COLOR_TEXT_MUTED,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+    }
+
+    // Rows (7 spacious two-line rows: Display Name + `key • Category`)
+    let row_h = scale(49, dpi);
+    for vis_i in 0..7 {
+        let pos = d.profiles_scroll.saturating_add(vis_i);
+        let Some(&idx) = filtered.get(pos) else {
             break;
         };
-        let ry = scale(236, dpi) + vis_i as i32 * row_h;
+        let Some(p) = d.cached_profiles.get(idx) else {
+            continue;
+        };
+        let ry = scale(261, dpi) + vis_i as i32 * row_h;
         let row_rc = RECT {
             left: left_card.left + 1,
             top: ry,
             right: left_card.right - 1,
             bottom: ry + row_h,
         };
-        if d.selected_profile_idx == Some(idx) {
+        let is_mix_1 = d.mix_mode && d.mix_primary_key.as_deref() == Some(p.key.as_str());
+        let is_mix_2 = d.mix_mode && d.mix_alternate_key.as_deref() == Some(p.key.as_str());
+        if is_mix_1 {
+            fill_rect_color(hdc, &row_rc, COLOR_PRIMARY_SOFT);
+        } else if is_mix_2 || d.selected_profile_idx == Some(idx) {
             fill_rect_color(hdc, &row_rc, COLOR_ROW_SELECTED);
         }
         fill_rect_color(
@@ -4140,25 +4787,63 @@ fn paint_tab_profiles(hdc: HDC, d: &DashboardInternals) {
             COLOR_BORDER,
         );
 
-        draw_text_line(
-            hdc,
-            &p.key,
-            scale(38, dpi),
-            ry,
-            scale(96, dpi),
-            row_h,
-            d.fonts.mono_bold,
-            COLOR_TEXT_MAIN,
-        );
+        let mut text_x = scale(38, dpi);
+        let mut text_w = scale(174, dpi);
+        if is_mix_1 || is_mix_2 {
+            let badge_sz = scale(20, dpi);
+            let b_top = ry + (row_h - badge_sz) / 2;
+            let b_rc = RECT {
+                left: scale(36, dpi),
+                top: b_top,
+                right: scale(36, dpi) + badge_sz,
+                bottom: b_top + badge_sz,
+            };
+            let bg = if is_mix_1 {
+                COLOR_PRIMARY
+            } else {
+                COLOR_MIX_ALT
+            };
+            draw_circle(hdc, &b_rc, bg, bg);
+            let mut bt = b_rc;
+            draw_text_styled(
+                hdc,
+                if is_mix_1 { "1" } else { "2" },
+                &mut bt,
+                d.fonts.small_bold,
+                COLOR_CARD_BG,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            text_x = scale(62, dpi);
+            text_w = scale(150, dpi);
+        }
+
         draw_text_line(
             hdc,
             &p.display_name,
-            scale(138, dpi),
-            ry,
-            scale(140, dpi),
-            row_h,
-            d.fonts.body,
+            text_x,
+            ry + scale(6, dpi),
+            text_w,
+            scale(19, dpi),
+            d.fonts.body_semi,
             COLOR_TEXT_MAIN,
+        );
+        let cat = cached_profile_category(p);
+        let meta = if is_mix_1 {
+            format!("{} • #1 Primary", p.key)
+        } else if is_mix_2 {
+            format!("{} • #2 Alternate", p.key)
+        } else {
+            format!("{} • {cat}", p.key)
+        };
+        draw_text_line(
+            hdc,
+            &meta,
+            text_x,
+            ry + scale(25, dpi),
+            text_w,
+            scale(17, dpi),
+            d.fonts.small,
+            COLOR_TEXT_OUTLINE,
         );
 
         let (mode_str, mbg, mfg, ipv4_str) = match &p.config {
@@ -4172,8 +4857,8 @@ fn paint_tab_profiles(hdc: HDC, d: &DashboardInternals) {
         };
         draw_pill(
             hdc,
-            scale(282, dpi),
-            ry + scale(12, dpi),
+            scale(216, dpi),
+            ry + scale(13, dpi),
             scale(52, dpi),
             scale(22, dpi),
             mode_str,
@@ -4184,24 +4869,25 @@ fn paint_tab_profiles(hdc: HDC, d: &DashboardInternals) {
         );
 
         let (enc_lbl, dbg, dfg) = match (p.doh.mode, p.dot.mode) {
-            (DohMode::Off, DotMode::Off) => ("Off", COLOR_INSET_BG, COLOR_TEXT_OUTLINE),
+            (DohMode::Off, DotMode::Off) => ("Plain DNS", COLOR_INSET_BG, COLOR_TEXT_OUTLINE),
             (DohMode::Off, DotMode::Strict) => {
                 ("DoT Strict", COLOR_PRIMARY_BADGE_BG, COLOR_PRIMARY)
             }
-            (DohMode::Off, _) => ("DoT On", COLOR_SECONDARY_SOFT, COLOR_SECONDARY_TEXT),
-            (DohMode::Strict, DotMode::Off) => ("Strict", COLOR_PRIMARY_BADGE_BG, COLOR_PRIMARY),
-            (_, DotMode::Off) => (
-                p.doh.mode.label(),
-                COLOR_SECONDARY_SOFT,
-                COLOR_SECONDARY_TEXT,
-            ),
+            (DohMode::Off, _) => ("DoT Auto", COLOR_SECONDARY_SOFT, COLOR_SECONDARY_TEXT),
+            (DohMode::Strict, DotMode::Off) => {
+                ("DoH Strict", COLOR_PRIMARY_BADGE_BG, COLOR_PRIMARY)
+            }
+            (DohMode::AutoFallback, DotMode::Off) => {
+                ("DoH Fallback", COLOR_SECONDARY_SOFT, COLOR_SECONDARY_TEXT)
+            }
+            (_, DotMode::Off) => ("DoH Auto", COLOR_SECONDARY_SOFT, COLOR_SECONDARY_TEXT),
             (_, _) => ("DoH + DoT", COLOR_PRIMARY_BADGE_BG, COLOR_PRIMARY),
         };
         draw_pill(
             hdc,
-            scale(344, dpi),
-            ry + scale(12, dpi),
-            scale(82, dpi),
+            scale(274, dpi),
+            ry + scale(13, dpi),
+            scale(100, dpi),
             scale(22, dpi),
             enc_lbl,
             dbg,
@@ -4214,15 +4900,14 @@ fn paint_tab_profiles(hdc: HDC, d: &DashboardInternals) {
         let (pbg, pfg) = match (p.last_latency_ms, p.last_latency_tested_unix) {
             (Some(ms), _) if ms <= 80 => (COLOR_SUCCESS_BG, COLOR_SUCCESS_TEXT),
             (Some(ms), _) if ms <= 200 => (COLOR_WARNING_BG, COLOR_WARNING_TEXT),
-            (Some(_), _) => (COLOR_ERROR_BG, COLOR_ERROR_TEXT),
-            (None, Some(_)) => (COLOR_ERROR_BG, COLOR_ERROR_TEXT),
+            (Some(_), _) | (None, Some(_)) => (COLOR_ERROR_BG, COLOR_ERROR_TEXT),
             (None, None) => (COLOR_INSET_BG, COLOR_TEXT_OUTLINE),
         };
         draw_pill(
             hdc,
-            scale(434, dpi),
-            ry + scale(12, dpi),
-            scale(62, dpi),
+            scale(382, dpi),
+            ry + scale(13, dpi),
+            scale(68, dpi),
             scale(22, dpi),
             &ping_lbl,
             pbg,
@@ -4234,19 +4919,19 @@ fn paint_tab_profiles(hdc: HDC, d: &DashboardInternals) {
         draw_text_line(
             hdc,
             &ipv4_str,
-            scale(506, dpi),
+            scale(460, dpi),
             ry,
-            scale(118, dpi),
+            scale(160, dpi),
             row_h,
             d.fonts.mono,
             COLOR_TEXT_MUTED,
         );
     }
 
-    // Bottom footer strip inside left card
+    // Bottom footer strip inside left card (includes scroll cue when list overflows)
     let bf_rc = RECT {
         left: left_card.left + 1,
-        top: scale(606, dpi),
+        top: scale(604, dpi),
         right: left_card.right - 1,
         bottom: left_card.bottom - 1,
     };
@@ -4261,19 +4946,35 @@ fn paint_tab_profiles(hdc: HDC, d: &DashboardInternals) {
         },
         COLOR_BORDER,
     );
+    let hint_text = if filtered.len() > 7 {
+        let start_n = d.profiles_scroll + 1;
+        let end_n = (d.profiles_scroll + 7).min(filtered.len());
+        let arrows = if d.profiles_scroll == 0 {
+            "Scroll ↓"
+        } else if end_n >= filtered.len() {
+            "Scroll ↑"
+        } else {
+            "Scroll ↑↓"
+        };
+        format!("Showing {start_n}–{end_n} of {} • {arrows}", filtered.len())
+    } else if d.mix_mode {
+        "Click #1 primary, then #2 alternate • Swap 1↔2 reorders".to_owned()
+    } else {
+        "Click a row to edit • Click PING to sort • UDP/53 RTT".to_owned()
+    };
     let mut hint_rc = RECT {
-        left: scale(178, dpi),
+        left: scale(170, dpi),
         top: bf_rc.top,
         right: bf_rc.right - scale(14, dpi),
         bottom: bf_rc.bottom,
     };
     draw_text_styled(
         hdc,
-        "Click any row to edit • Pings measure real UDP/53 RTT",
+        &hint_text,
         &mut hint_rc,
         d.fonts.small,
         COLOR_TEXT_OUTLINE,
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
     );
 
     // Right Card: Profile Editor
@@ -4282,8 +4983,8 @@ fn paint_tab_profiles(hdc: HDC, d: &DashboardInternals) {
     draw_icon_chip(
         hdc,
         scale(674, dpi),
-        scale(160, dpi),
-        scale(32, dpi),
+        scale(156, dpi),
+        scale(30, dpi),
         COLOR_PRIMARY_SOFT,
         COLOR_PRIMARY,
         "E",
@@ -4292,24 +4993,27 @@ fn paint_tab_profiles(hdc: HDC, d: &DashboardInternals) {
     draw_text_line(
         hdc,
         "Profile Editor",
-        scale(716, dpi),
-        scale(158, dpi),
+        scale(714, dpi),
+        scale(154, dpi),
         scale(200, dpi),
         scale(20, dpi),
         d.fonts.title,
         COLOR_TEXT_MAIN,
     );
-    let ed_sub = d
-        .selected_profile_idx
-        .and_then(|i| d.cached_profiles.get(i))
-        .map(|p| format!("Editing `{}` or populate with a preset.", p.key))
-        .unwrap_or_else(|| "Create a new profile or pick a quick-fill preset.".to_owned());
+    let ed_sub = if let (Some(k1), Some(k2)) = (&d.mix_primary_key, &d.mix_alternate_key) {
+        format!("Mixing #1 {k1} + #2 {k2}")
+    } else {
+        d.selected_profile_idx
+            .and_then(|i| d.cached_profiles.get(i))
+            .map(|p| format!("Editing “{}” or choose a preset.", p.key))
+            .unwrap_or_else(|| "Create a new profile or choose a preset.".to_owned())
+    };
     draw_text_line(
         hdc,
         &ed_sub,
-        scale(716, dpi),
-        scale(179, dpi),
-        scale(340, dpi),
+        scale(714, dpi),
+        scale(173, dpi),
+        scale(342, dpi),
         scale(18, dpi),
         d.fonts.small,
         COLOR_TEXT_MUTED,
@@ -4324,10 +5028,10 @@ fn paint_tab_profiles(hdc: HDC, d: &DashboardInternals) {
         d,
     );
 
-    // Field labels + rounded edit frames
+    // Field labels + high-contrast rounded edit frames
     draw_text_line(
         hdc,
-        "Profile Key (a-z, 0-9, -)",
+        "Profile key (a–z, 0–9, -)",
         scale(674, dpi),
         scale(240, dpi),
         scale(240, dpi),
@@ -4349,7 +5053,7 @@ fn paint_tab_profiles(hdc: HDC, d: &DashboardInternals) {
 
     draw_text_line(
         hdc,
-        "Display Name",
+        "Display name",
         scale(674, dpi),
         scale(290, dpi),
         scale(260, dpi),
@@ -4361,7 +5065,7 @@ fn paint_tab_profiles(hdc: HDC, d: &DashboardInternals) {
 
     draw_text_line(
         hdc,
-        "IPv4 Servers (comma-separated)",
+        "IPv4 servers (comma-separated)",
         scale(674, dpi),
         scale(340, dpi),
         scale(320, dpi),
@@ -4373,7 +5077,7 @@ fn paint_tab_profiles(hdc: HDC, d: &DashboardInternals) {
 
     draw_text_line(
         hdc,
-        "IPv6 Servers (optional)",
+        "IPv6 servers (optional)",
         scale(674, dpi),
         scale(390, dpi),
         scale(320, dpi),
@@ -4395,7 +5099,7 @@ fn paint_tab_profiles(hdc: HDC, d: &DashboardInternals) {
     );
     draw_text_line(
         hdc,
-        "DoH URL (https://...)",
+        "DoH URL (https://…)",
         scale(822, dpi),
         scale(440, dpi),
         scale(238, dpi),
@@ -4417,7 +5121,7 @@ fn paint_tab_profiles(hdc: HDC, d: &DashboardInternals) {
     );
     draw_text_line(
         hdc,
-        "DoT Host (host[:853])",
+        "DoT host (host[:853])",
         scale(822, dpi),
         scale(490, dpi),
         scale(238, dpi),
@@ -4427,7 +5131,29 @@ fn paint_tab_profiles(hdc: HDC, d: &DashboardInternals) {
     );
     draw_input_frame(hdc, 822, 508, 238, 28, dpi);
 
-    // Inline feedback line
+    // Explicit target adapter label right above Save & Apply
+    let target_label = selected_adapter(d)
+        .or_else(|| select_primary_adapter(&d.cached_adapters))
+        .map(|a| {
+            if a.has_default_route {
+                format!("Applies to: {} (Active uplink)", a.friendly_name)
+            } else {
+                format!("Applies to: {}", a.friendly_name)
+            }
+        })
+        .unwrap_or_else(|| "Applies to: No adapter selected".to_owned());
+    draw_text_line(
+        hdc,
+        &target_label,
+        scale(674, dpi),
+        scale(541, dpi),
+        scale(386, dpi),
+        scale(17, dpi),
+        d.fonts.small_bold,
+        COLOR_PRIMARY,
+    );
+
+    // Inline feedback line right below target
     let fb_color = if d.prof_feedback_is_error {
         COLOR_ERROR
     } else {
@@ -4437,7 +5163,7 @@ fn paint_tab_profiles(hdc: HDC, d: &DashboardInternals) {
         hdc,
         &d.prof_feedback,
         scale(674, dpi),
-        scale(548, dpi),
+        scale(560, dpi),
         scale(386, dpi),
         scale(18, dpi),
         d.fonts.small,
@@ -4448,9 +5174,9 @@ fn paint_tab_profiles(hdc: HDC, d: &DashboardInternals) {
         hdc,
         &RECT {
             left: scale(674, dpi),
-            top: scale(577, dpi),
+            top: scale(582, dpi),
             right: scale(1060, dpi),
-            bottom: scale(578, dpi),
+            bottom: scale(583, dpi),
         },
         COLOR_BORDER,
     );
@@ -4733,7 +5459,7 @@ fn paint_tab_ics(hdc: HDC, d: &DashboardInternals) {
 
     let items = [
         "Requires at least two distinct network adapters (one public uplink, one private downstream).",
-        "Depends on the Windows `SharedAccess` service (status shown on the left).",
+        "Depends on the Windows SharedAccess service (status shown on the left).",
         "If the second adapter fails to enable, NetToggle RS automatically rolls back the first adapter.",
     ];
     for (i, text) in items.iter().enumerate() {
@@ -4930,7 +5656,7 @@ fn paint_tab_settings(hdc: HDC, d: &DashboardInternals) {
             COLOR_TEXT_MUTED,
         ),
         UpdateUiState::Checking => (
-            "Checking GitHub Releases for updates...".to_owned(),
+            "Checking GitHub Releases for updates…".to_owned(),
             COLOR_TEXT_MUTED,
         ),
         UpdateUiState::UpToDate { latest } => (
@@ -4949,7 +5675,7 @@ fn paint_tab_settings(hdc: HDC, d: &DashboardInternals) {
             COLOR_PRIMARY,
         ),
         UpdateUiState::Installing { version } => (
-            format!("Downloading & verifying v{version}..."),
+            format!("Downloading & verifying v{version}…"),
             COLOR_PRIMARY,
         ),
         UpdateUiState::Failed(err) => (format!("Update error: {err}"), COLOR_ERROR),
@@ -5069,12 +5795,8 @@ fn paint_tab_settings(hdc: HDC, d: &DashboardInternals) {
     );
     for (ix, label, hint) in [
         (484, "Auto-revert timeout (s)", "Set to 0 to disable"),
-        (
-            681,
-            "Restart wait delay (ms)",
-            "Valid range: 100 – 30000 ms",
-        ),
-        (878, "Debounce (ms)", "Valid range: 50 – 5000 ms"),
+        (681, "Restart wait delay (ms)", "Valid range: 100–30000 ms"),
+        (878, "Debounce (ms)", "Valid range: 50–5000 ms"),
     ] {
         draw_text_line(
             hdc,
@@ -5219,6 +5941,28 @@ fn draw_card(hdc: HDC, rc: &RECT, dpi: u32) {
     draw_round_rect(hdc, rc, scale(14, dpi), COLOR_CARD_BG, COLOR_BORDER, 1);
 }
 
+fn draw_focus_ring(hdc: HDC, rc: &RECT, radius: i32, color: COLORREF) {
+    // SAFETY: Draws a hollow 2px rounded focus perimeter using stock `NULL_BRUSH`.
+    unsafe {
+        let null_brush = GetStockObject(NULL_BRUSH);
+        let pen = CreatePen(PS_SOLID, 2, color);
+        let _pg = GdiObjectGuard(HGDIOBJ(pen.0));
+        let old_b = SelectObject(hdc, null_brush);
+        let old_p = SelectObject(hdc, HGDIOBJ(pen.0));
+        let _ = RoundRect(
+            hdc,
+            rc.left + 1,
+            rc.top + 1,
+            rc.right - 1,
+            rc.bottom - 1,
+            radius,
+            radius,
+        );
+        SelectObject(hdc, old_b);
+        SelectObject(hdc, old_p);
+    }
+}
+
 fn draw_input_frame(hdc: HDC, x: i32, y: i32, w: i32, h: i32, dpi: u32) {
     let rc = scaled_rect(x, y, w, h, dpi);
     draw_round_rect(
@@ -5226,7 +5970,7 @@ fn draw_input_frame(hdc: HDC, x: i32, y: i32, w: i32, h: i32, dpi: u32) {
         &rc,
         scale(6, dpi),
         COLOR_CARD_BG,
-        COLOR_BORDER_STRONG,
+        COLOR_CONTROL_BORDER,
         1,
     );
 }

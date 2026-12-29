@@ -14,6 +14,7 @@
 //! - [`gui`] — native Windows tabbed Dashboard GUI.
 //! - [`tray`] — native Windows system tray UI, dynamic context menu, and link-drop alerts.
 //! - [`updater`] — WinHTTP GitHub Releases checker with SHA-256 verified self-update.
+//! - [`proxy`] — opt-in (`encrypted-proxy` feature) loopback DoQ / DoH3 proxy scaffolding.
 
 pub mod adapters;
 pub mod config;
@@ -22,6 +23,8 @@ pub mod dns_ping;
 #[cfg(feature = "tray")]
 pub mod gui;
 pub mod ics;
+#[cfg(feature = "encrypted-proxy")]
+pub mod proxy;
 pub mod snapshot;
 pub mod system;
 pub mod traits;

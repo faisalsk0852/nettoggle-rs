@@ -110,6 +110,10 @@ struct Cli {
     #[arg(long)]
     check_update: bool,
 
+    /// Internal flag passed during self-update relaunch so the new process waits for exit.
+    #[arg(long, hide = true)]
+    post_update: bool,
+
     /// Log level filter (`error`, `warn`, `info`, `debug`, `trace`; overrides config).
     #[arg(long)]
     log_level: Option<String>,
@@ -183,7 +187,18 @@ fn main() -> Result<()> {
 
     #[cfg(feature = "tray")]
     if cli.tray || !has_explicit_cli_action {
-        let instance = nettoggle_rs::system::SingleInstanceGuard::acquire();
+        let mut instance = nettoggle_rs::system::SingleInstanceGuard::acquire();
+        if instance.already_running && cli.post_update {
+            // Wait up to ~5s for the previous binary to exit after launching this update.
+            for _ in 0..25 {
+                std::thread::sleep(Duration::from_millis(200));
+                drop(instance);
+                instance = nettoggle_rs::system::SingleInstanceGuard::acquire();
+                if !instance.already_running {
+                    break;
+                }
+            }
+        }
         if instance.already_running {
             let _ = nettoggle_rs::system::signal_existing_instance();
             return Ok(());
@@ -196,6 +211,24 @@ fn main() -> Result<()> {
         anyhow::bail!("This binary was built without the `tray` feature.");
     }
     let _ = has_explicit_cli_action;
+
+    // Enforce snapshot directory confinement when invoked elevated outside --dry-run.
+    if nettoggle_rs::system::is_process_elevated()
+        && !cli.dry_run
+        && let Ok(default_dir) = default_snapshots_dir()
+    {
+        if let Some(ref explicit_snap) = cli.snapshot_path {
+            let _ = validate_confined_snapshot_path(explicit_snap, &default_dir)?;
+        }
+        if let Some(ref explicit_restore) = cli.restore_snapshot
+            && !explicit_restore.is_empty()
+        {
+            let _ = validate_confined_snapshot_path(
+                std::path::Path::new(explicit_restore),
+                &default_dir,
+            )?;
+        }
+    }
 
     let win32 = Win32NetworkBackend::new();
 
@@ -246,6 +279,72 @@ fn resolve_snapshot_path(cli: &Cli, config: &AppConfig) -> Result<PathBuf> {
         return Ok(path);
     }
     default_snapshot_path().context("failed to resolve default snapshot path")
+}
+
+fn default_snapshots_dir() -> Result<PathBuf> {
+    let default_file =
+        default_snapshot_path().context("failed to resolve default snapshot path")?;
+    default_file
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .context("default snapshot path has no parent directory")
+}
+
+/// Ensures `candidate` resides strictly inside `snapshots_dir` without `..` traversal.
+fn validate_confined_snapshot_path(
+    candidate: &std::path::Path,
+    snapshots_dir: &std::path::Path,
+) -> Result<PathBuf> {
+    use std::path::Component;
+    for comp in candidate.components() {
+        if matches!(comp, Component::ParentDir) {
+            anyhow::bail!(
+                "refusing snapshot path `{}` containing parent traversal (`..`)",
+                candidate.display()
+            );
+        }
+    }
+    let base = if snapshots_dir.exists() {
+        std::fs::canonicalize(snapshots_dir).unwrap_or_else(|_| snapshots_dir.to_path_buf())
+    } else {
+        snapshots_dir.to_path_buf()
+    };
+    let resolved = if candidate.exists() {
+        std::fs::canonicalize(candidate).with_context(|| {
+            format!(
+                "failed to canonicalize snapshot path `{}`",
+                candidate.display()
+            )
+        })?
+    } else {
+        let parent = candidate
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "snapshot path `{}` must live inside `{}`",
+                    candidate.display(),
+                    snapshots_dir.display()
+                )
+            })?;
+        let canon_parent = if parent.exists() {
+            std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf())
+        } else {
+            parent.to_path_buf()
+        };
+        let file_name = candidate
+            .file_name()
+            .ok_or_else(|| anyhow::anyhow!("snapshot path has no filename"))?;
+        canon_parent.join(file_name)
+    };
+    if !resolved.starts_with(&base) {
+        anyhow::bail!(
+            "refusing snapshot path `{}` outside `{}`",
+            candidate.display(),
+            snapshots_dir.display()
+        );
+    }
+    Ok(resolved)
 }
 
 fn init_tracing(level: &str) {
@@ -783,6 +882,31 @@ ipv6 = []
         assert_eq!(test_all.test_dns.as_deref(), Some(""));
         let test_one = Cli::try_parse_from(["nettoggle-rs", "--test-dns", "cloudflare"]).unwrap();
         assert_eq!(test_one.test_dns.as_deref(), Some("cloudflare"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn confined_snapshot_path_blocks_traversal_and_outside_dirs() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("nettoggle_confine_{nanos}"));
+        let snaps = dir.join("snapshots");
+        std::fs::create_dir_all(&snaps).unwrap();
+        let ok_file = snaps.join("last.json");
+        std::fs::write(&ok_file, b"{}").unwrap();
+        let outside = dir.join("outside.json");
+        std::fs::write(&outside, b"{}").unwrap();
+
+        assert!(validate_confined_snapshot_path(&ok_file, &snaps).is_ok());
+        assert!(validate_confined_snapshot_path(&snaps.join("new.json"), &snaps).is_ok());
+        assert!(validate_confined_snapshot_path(&outside, &snaps).is_err());
+        assert!(
+            validate_confined_snapshot_path(&snaps.join("..").join("outside.json"), &snaps)
+                .is_err()
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
