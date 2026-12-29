@@ -479,6 +479,7 @@ fn enumerate_connections(
             err.message(),
         )
     })?;
+    // SAFETY: `collection` is a live COM `INetSharingEveryConnectionCollection` owned by this thread.
     let enum_unk = unsafe { collection._NewEnum() }.map_err(|err| {
         classify_ics_hresult(
             "INetSharingEveryConnectionCollection::_NewEnum",
@@ -529,6 +530,7 @@ fn enumerate_connections(
                 err.message(),
             )
         })?;
+        // SAFETY: `props` is a live `INetConnectionProps` COM reference owned by this thread.
         let raw_guid = unsafe { props.Guid() }.map_err(|err| {
             classify_ics_hresult(
                 "INetConnectionProps::Guid",
@@ -544,11 +546,13 @@ fn enumerate_connections(
             })?;
         let guid = normalize_guid(&guid_str)?;
 
+        // SAFETY: `props` is a live `INetConnectionProps` COM reference owned by this thread.
         let name = unsafe { props.Name() }
             .ok()
             .and_then(|b| String::try_from(&b).ok())
             .unwrap_or_else(|| guid.clone());
 
+        // SAFETY: `manager` and `conn` are live COM references owned by this MTA worker thread.
         let config = unsafe { manager.get_INetSharingConfigurationForINetConnection(&conn) }
             .map_err(|err| {
                 classify_ics_hresult(
@@ -559,6 +563,7 @@ fn enumerate_connections(
                 )
             })?;
 
+        // SAFETY: `config` is a live `INetSharingConfiguration` COM reference owned by this thread.
         let enabled = unsafe { config.SharingEnabled() }.map_err(|err| {
             classify_ics_hresult(
                 "INetSharingConfiguration::SharingEnabled",
@@ -569,6 +574,7 @@ fn enumerate_connections(
         })?;
 
         let role = if enabled.0 != 0 {
+            // SAFETY: `config` is a live `INetSharingConfiguration` COM reference owned by this thread.
             let sharing_type = unsafe { config.SharingConnectionType() }.map_err(|err| {
                 classify_ics_hresult(
                     "INetSharingConfiguration::SharingConnectionType",

@@ -324,8 +324,11 @@ unsafe fn parse_single_adapter(
         }
     };
 
+    // SAFETY: `entry` comes from the live `GetAdaptersAddresses` buffer for this loop iteration;
+    // `pwstr_to_string` bounds reads to `MAX_ADAPTER_TEXT_UNITS` and stops at NUL.
     let friendly_name =
         unsafe { pwstr_to_string(entry.FriendlyName, MAX_ADAPTER_TEXT_UNITS, "FriendlyName") }?;
+    // SAFETY: Same live `entry` buffer; read is bounded by `MAX_ADAPTER_TEXT_UNITS` until NUL.
     let description =
         unsafe { pwstr_to_string(entry.Description, MAX_ADAPTER_TEXT_UNITS, "Description") }?;
     let interface_alias = match alias_from_luid(luid) {
@@ -344,8 +347,11 @@ unsafe fn parse_single_adapter(
     let mac_len = (entry.PhysicalAddressLength as usize).min(entry.PhysicalAddress.len());
     let mac_address = entry.PhysicalAddress.get(..mac_len).and_then(format_mac);
 
+    // SAFETY: `entry.FirstUnicastAddress` is valid while the `GetAdaptersAddresses` buffer is live;
+    // `collect_unicast_ips` walks the linked list with a bounded cap and checks null pointers.
     let (ipv4_addresses, ipv6_addresses) =
         unsafe { collect_unicast_ips(entry.FirstUnicastAddress) };
+    // SAFETY: `entry.FirstGatewayAddress` is valid while the `GetAdaptersAddresses` buffer is live.
     let mut default_gateways = unsafe { collect_gateway_ips(entry.FirstGatewayAddress) };
     if let Some(route_gateways) = default_routes.gateways_by_luid.get(&luid) {
         for gw in route_gateways {
@@ -354,6 +360,7 @@ unsafe fn parse_single_adapter(
     }
     let has_default_route =
         default_routes.route_luids.contains(&luid) || !default_gateways.is_empty();
+    // SAFETY: `entry.FirstDnsServerAddress` is valid while the `GetAdaptersAddresses` buffer is live.
     let dns_servers = unsafe { collect_dns_ips(entry.FirstDnsServerAddress) };
 
     let kind = classify_adapter_kind(entry.IfType, &description, &friendly_name);
@@ -998,12 +1005,14 @@ mod tests {
             lpSockaddr: short.as_mut_ptr().cast(),
             iSockaddrLength: 4,
         };
+        // SAFETY: `short` is valid for 4 bytes and `socket_address_to_ip` checks `iSockaddrLength` before reading.
         assert_eq!(unsafe { socket_address_to_ip(&sa) }, None);
 
         let null_sa = SOCKET_ADDRESS {
             lpSockaddr: ptr::null_mut(),
             iSockaddrLength: 16,
         };
+        // SAFETY: `socket_address_to_ip` returns `None` immediately when `lpSockaddr` is null.
         assert_eq!(unsafe { socket_address_to_ip(&null_sa) }, None);
     }
 

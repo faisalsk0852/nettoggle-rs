@@ -1,13 +1,15 @@
 # NetToggle RS
 
-[![Release](https://img.shields.io/github/v/release/faisalsk0852/nettoggle-rs?style=flat-square&color=10b981)](https://github.com/faisalsk0852/nettoggle-rs/releases/latest)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
-[![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20(x64)-0078d4?style=flat-square)](#setup-guide-windows-10--11)
-[![Built with Rust](https://img.shields.io/badge/built%20with-Rust-orange?style=flat-square&logo=rust)](Cargo.toml)
-[![Binary Size](https://img.shields.io/badge/binary-~2.0%20MB-0f172a?style=flat-square)](https://github.com/faisalsk0852/nettoggle-rs/releases)
-[![Downloads](https://img.shields.io/github/downloads/faisalsk0852/nettoggle-rs/total?style=flat-square&color=64748b)](https://github.com/faisalsk0852/nettoggle-rs/releases)
+A lightweight, single-binary Windows utility (**GUI + System Tray + CLI**) written in Rust.
 
-A lightweight, single-binary Windows utility (**GUI + System Tray + CLI**) written in Rust for inspecting network adapters, switching DNS profiles, managing Internet Connection Sharing (ICS), bouncing wedged adapters, flushing DNS, and monitoring link drops.
+[![version](https://img.shields.io/github/v/release/faisalsk0852/nettoggle-rs?label=version&color=2e6f40)](https://github.com/faisalsk0852/nettoggle-rs/releases/latest)
+[![downloads](https://img.shields.io/github/downloads/faisalsk0852/nettoggle-rs/total?label=downloads&color=5b6472)](https://github.com/faisalsk0852/nettoggle-rs/releases)
+[![Stars](https://img.shields.io/github/stars/faisalsk0852/nettoggle-rs?style=social)](https://github.com/faisalsk0852/nettoggle-rs/stargazers)
+[![Windows tests](https://img.shields.io/github/actions/workflow/status/faisalsk0852/nettoggle-rs/ci.yml?branch=main&label=Windows%20tests)](https://github.com/faisalsk0852/nettoggle-rs/actions/workflows/ci.yml)
+[![license](https://img.shields.io/github/license/faisalsk0852/nettoggle-rs?label=license&color=5b6472)](LICENSE)
+[![community standards](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fapi.github.com%2Frepos%2Ffaisalsk0852%2Fnettoggle-rs%2Fcommunity%2Fprofile&query=%24.health_percentage&suffix=%25&label=community%20standards&color=3f6a52)](https://github.com/faisalsk0852/nettoggle-rs/community)
+
+Manage network adapters, switch DNS profiles, configure Internet Connection Sharing (ICS), bounce wedged adapters, flush DNS, and monitor link drops from one standalone executable.
 
 - **Single standalone executable (~2.0 MB)** — zero Electron, zero WebView2, zero external assets.
 - **Native Windows 10/11 UI** — Common Controls v6, Per-Monitor DPI v2 scaling, embedded icon, WCAG 2.2 AA contrast & focus rings across owner-drawn controls, and event-driven IP Helper callbacks (`NotifyIpInterfaceChange` / `NotifyUnicastIpAddressChange`) with zero polling CPU usage.
