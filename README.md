@@ -7,7 +7,7 @@ A lightweight, single-binary Windows utility (**GUI + System Tray + CLI**) writt
 [![Stars](https://img.shields.io/github/stars/faisalsk0852/nettoggle-rs?style=social)](https://github.com/faisalsk0852/nettoggle-rs/stargazers)
 [![Windows tests](https://img.shields.io/github/actions/workflow/status/faisalsk0852/nettoggle-rs/ci.yml?branch=main&label=Windows%20tests)](https://github.com/faisalsk0852/nettoggle-rs/actions/workflows/ci.yml)
 [![license](https://img.shields.io/github/license/faisalsk0852/nettoggle-rs?label=license&color=5b6472)](LICENSE)
-[![community standards](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fapi.github.com%2Frepos%2Ffaisalsk0852%2Fnettoggle-rs%2Fcommunity%2Fprofile&query=%24.health_percentage&suffix=%25&label=community%20standards&color=3f6a52)](https://github.com/faisalsk0852/nettoggle-rs/community)
+[![community standards](https://img.shields.io/badge/community%20standards-100%25-3f6a52)](https://github.com/faisalsk0852/nettoggle-rs/community)
 
 Manage network adapters, switch DNS profiles, configure Internet Connection Sharing (ICS), bounce wedged adapters, flush DNS, and monitor link drops from one standalone executable.
 
